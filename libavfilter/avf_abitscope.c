@@ -77,11 +77,11 @@ static int query_formats(const AVFilterContext *ctx,
     static const enum AVPixelFormat pix_fmts[] = { AV_PIX_FMT_RGBA, AV_PIX_FMT_NONE };
     int ret;
 
-    formats = ff_make_format_list(sample_fmts);
+    formats = ff_make_sample_format_list(sample_fmts);
     if ((ret = ff_formats_ref(formats, &cfg_in[0]->formats)) < 0)
         return ret;
 
-    formats = ff_make_format_list(pix_fmts);
+    formats = ff_make_pixel_format_list(pix_fmts);
     if ((ret = ff_formats_ref(formats, &cfg_out[0]->formats)) < 0)
         return ret;
 
@@ -287,6 +287,7 @@ static av_cold void uninit(AVFilterContext *ctx)
     AudioBitScopeContext *s = ctx->priv;
 
     av_frame_free(&s->outpicref);
+    av_freep(&s->fg);
 }
 
 static const AVFilterPad inputs[] = {

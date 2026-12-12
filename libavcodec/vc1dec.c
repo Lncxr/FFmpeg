@@ -336,7 +336,7 @@ static int vc1_decode_sprites(VC1Context *v, GetBitContext* gb)
     return 0;
 }
 
-static void vc1_sprite_flush(AVCodecContext *avctx)
+static av_cold void vc1_sprite_flush(AVCodecContext *avctx)
 {
     VC1Context *v     = avctx->priv_data;
     MpegEncContext *s = &v->s;
@@ -374,7 +374,10 @@ static av_cold int vc1_decode_init_alloc_tables(VC1Context *v)
         return AVERROR(ENOMEM);
 
     v->n_allocated_blks = s->mb_width + 2;
-    v->block            = av_malloc(sizeof(*v->block) * v->n_allocated_blks);
+    // FIXME: The 4x4 and 4x8 LASX and 4x8 MSA inverse transform DSP functions
+    // overread the (offsetted) input block, hence the padding.
+    v->block            = av_malloc(sizeof(*v->block) * v->n_allocated_blks +
+                                    4 * sizeof(***v->block) * (HAVE_LASX || HAVE_MSA));
     v->cbp_base         = av_malloc(sizeof(v->cbp_base[0]) * 3 * s->mb_stride);
     if (!v->block || !v->cbp_base)
         return AVERROR(ENOMEM);
@@ -396,12 +399,10 @@ static av_cold int vc1_decode_init_alloc_tables(VC1Context *v)
     v->mb_type_base = av_mallocz(s->b8_stride * (mb_height * 2 + 1) + s->mb_stride * (mb_height + 1) * 2);
     if (!v->mb_type_base)
         return AVERROR(ENOMEM);
-    v->mb_type[0]   = v->mb_type_base + s->b8_stride + 1;
-    v->mb_type[1]   = v->mb_type_base + s->b8_stride * (mb_height * 2 + 1) + s->mb_stride + 1;
-    v->mb_type[2]   = v->mb_type[1] + s->mb_stride * (mb_height + 1);
+    v->mb_type = v->mb_type_base + s->b8_stride + 1;
 
     /* allocate memory to store block level MV info */
-    v->blk_mv_type_base = av_mallocz(     s->b8_stride * (mb_height * 2 + 1) + s->mb_stride * (mb_height + 1) * 2);
+    v->blk_mv_type_base = av_mallocz(     s->b8_stride * (mb_height * 2 + 1));
     if (!v->blk_mv_type_base)
         return AVERROR(ENOMEM);
     v->blk_mv_type      = v->blk_mv_type_base + s->b8_stride + 1;
@@ -422,7 +423,7 @@ static av_cold int vc1_decode_init_alloc_tables(VC1Context *v)
                 return AVERROR(ENOMEM);
     }
 
-    ret = ff_intrax8_common_init(s->avctx, &v->x8, s->block,
+    ret = ff_intrax8_common_init(s->avctx, &v->x8, v->blk,
                                  s->mb_width, s->mb_height);
     if (ret < 0)
         return ret;
@@ -469,9 +470,6 @@ av_cold int ff_vc1_decode_init(AVCodecContext *avctx)
     ret = ff_mpv_common_init(s);
     if (ret < 0)
         return ret;
-
-    ff_permute_scantable(s->intra_scantable.permutated, ff_wmv1_scantable[1],
-                         s->idsp.idct_permutation);
 
     ret = vc1_decode_init_alloc_tables(v);
     if (ret < 0) {
@@ -664,49 +662,16 @@ static av_cold int vc1_decode_init(AVCodecContext *avctx)
             av_log(avctx, AV_LOG_INFO, "Read %i bits in overflow\n", -count);
         }
     } else { // VC1/WVC1/WVP2
-        const uint8_t *start = avctx->extradata;
-        const uint8_t *end = avctx->extradata + avctx->extradata_size;
-        const uint8_t *next;
-        int size, buf2_size;
-        uint8_t *buf2 = NULL;
-        int seq_initialized = 0, ep_initialized = 0;
+        int seq_initialized, ep_initialized;
 
         if (avctx->extradata_size < 16) {
             av_log(avctx, AV_LOG_ERROR, "Extradata size too small: %i\n", avctx->extradata_size);
             return AVERROR_INVALIDDATA;
         }
 
-        buf2  = av_mallocz(avctx->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
-        if (!buf2)
-            return AVERROR(ENOMEM);
-
-        start = find_next_marker(start, end); // in WVC1 extradata first byte is its size, but can be 0 in mkv
-        next  = start;
-        for (; next < end; start = next) {
-            next = find_next_marker(start + 4, end);
-            size = next - start - 4;
-            if (size <= 0)
-                continue;
-            buf2_size = v->vc1dsp.vc1_unescape_buffer(start + 4, size, buf2);
-            init_get_bits(&gb, buf2, buf2_size * 8);
-            switch (AV_RB32(start)) {
-            case VC1_CODE_SEQHDR:
-                if ((ret = ff_vc1_decode_sequence_header(avctx, v, &gb)) < 0) {
-                    av_free(buf2);
-                    return ret;
-                }
-                seq_initialized = 1;
-                break;
-            case VC1_CODE_ENTRYPOINT:
-                if ((ret = ff_vc1_decode_entry_point(avctx, v, &gb)) < 0) {
-                    av_free(buf2);
-                    return ret;
-                }
-                ep_initialized = 1;
-                break;
-            }
-        }
-        av_free(buf2);
+        ret = ff_vc1_decode_extradata(avctx, v, &seq_initialized, &ep_initialized);
+        if (ret < 0)
+            return ret;
         if (!seq_initialized || !ep_initialized) {
             av_log(avctx, AV_LOG_ERROR, "Incomplete extradata\n");
             return AVERROR_INVALIDDATA;
@@ -837,8 +802,11 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
     if(s->avctx->flags & AV_CODEC_FLAG_LOW_DELAY)
         s->low_delay = 1;
 
+    if (buf_size >= 4 && AV_RB32(&buf[buf_size-4]) == VC1_CODE_ENDOFSEQ)
+        buf_size -= 4;
+
     /* no supplementary picture */
-    if (buf_size == 0 || (buf_size == 4 && AV_RB32(buf) == VC1_CODE_ENDOFSEQ)) {
+    if (buf_size == 0) {
         /* special case for last picture */
         if (s->low_delay == 0 && s->next_pic.ptr) {
             if ((ret = av_frame_ref(pict, s->next_pic.ptr->f)) < 0)
@@ -890,8 +858,11 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                     }
                     buf_size3 = v->vc1dsp.vc1_unescape_buffer(start + 4, size,
                                                               slices[n_slices].buf);
-                    init_get_bits(&slices[n_slices].gb, slices[n_slices].buf,
-                                  buf_size3 << 3);
+                    ret = init_get_bits8(&slices[n_slices].gb, slices[n_slices].buf, buf_size3);
+                    if (ret < 0) {
+                        av_freep(&slices[n_slices].buf);
+                        goto err;
+                    }
                     slices[n_slices].mby_start = avctx->coded_height + 31 >> 5;
                     slices[n_slices].rawbuf = start;
                     slices[n_slices].raw_size = size + 4;
@@ -901,8 +872,10 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                 }
                 case VC1_CODE_ENTRYPOINT: /* it should be before frame data */
                     buf_size2 = v->vc1dsp.vc1_unescape_buffer(start + 4, size, buf2);
-                    init_get_bits(&s->gb, buf2, buf_size2 * 8);
-                    ff_vc1_decode_entry_point(avctx, v, &s->gb);
+                    ret = init_get_bits8(&v->gb, buf2, buf_size2);
+                    if (ret < 0)
+                        goto err;
+                    ff_vc1_decode_entry_point(avctx, v, &v->gb);
                     break;
                 case VC1_CODE_SLICE: {
                     int buf_size3;
@@ -920,8 +893,11 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                     }
                     buf_size3 = v->vc1dsp.vc1_unescape_buffer(start + 4, size,
                                                               slices[n_slices].buf);
-                    init_get_bits(&slices[n_slices].gb, slices[n_slices].buf,
-                                  buf_size3 << 3);
+                    ret = init_get_bits8(&slices[n_slices].gb, slices[n_slices].buf, buf_size3);
+                    if (ret < 0) {
+                        av_freep(&slices[n_slices].buf);
+                        goto err;
+                    }
                     slices[n_slices].mby_start = get_bits(&slices[n_slices].gb, 9);
                     slices[n_slices].rawbuf = start;
                     slices[n_slices].raw_size = size + 4;
@@ -954,8 +930,11 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                     goto err;
                 }
                 buf_size3 = v->vc1dsp.vc1_unescape_buffer(divider + 4, buf + buf_size - divider - 4, slices[n_slices].buf);
-                init_get_bits(&slices[n_slices].gb, slices[n_slices].buf,
-                              buf_size3 << 3);
+                ret = init_get_bits8(&slices[n_slices].gb, slices[n_slices].buf, buf_size3);
+                if (ret < 0) {
+                    av_freep(&slices[n_slices].buf);
+                    goto err;
+                }
                 slices[n_slices].mby_start = s->mb_height + 1 >> 1;
                 slices[n_slices].rawbuf = divider;
                 slices[n_slices].raw_size = buf + buf_size - divider;
@@ -966,16 +945,18 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
         } else {
             buf_size2 = v->vc1dsp.vc1_unescape_buffer(buf, buf_size, buf2);
         }
-        init_get_bits(&s->gb, buf2, buf_size2*8);
-    } else{
-        ret = init_get_bits8(&s->gb, buf, buf_size);
+        ret = init_get_bits8(&v->gb, buf2, buf_size2);
         if (ret < 0)
-            return ret;
+            goto err;
+    } else{
+        ret = init_get_bits8(&v->gb, buf, buf_size);
+        if (ret < 0)
+            goto err;
     }
 
     if (v->res_sprite) {
-        v->new_sprite  = !get_bits1(&s->gb);
-        v->two_sprites =  get_bits1(&s->gb);
+        v->new_sprite  = !get_bits1(&v->gb);
+        v->two_sprites =  get_bits1(&v->gb);
         /* res_sprite means a Windows Media Image stream, AV_CODEC_ID_*IMAGE means
            we're using the sprite compositor. These are intentionally kept separate
            so you can get the raw sprites by using the wmv3 decoder for WMVP or
@@ -1018,11 +999,11 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
     v->pic_header_flag = 0;
     v->first_pic_header_flag = 1;
     if (v->profile < PROFILE_ADVANCED) {
-        if ((ret = ff_vc1_parse_frame_header(v, &s->gb)) < 0) {
+        if ((ret = ff_vc1_parse_frame_header(v, &v->gb)) < 0) {
             goto err;
         }
     } else {
-        if ((ret = ff_vc1_parse_frame_header_adv(v, &s->gb)) < 0) {
+        if ((ret = ff_vc1_parse_frame_header_adv(v, &v->gb)) < 0) {
             goto err;
         }
     }
@@ -1105,12 +1086,12 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                     goto err;
 
                 for (i = 0 ; i < n_slices1 + 1; i++) {
-                    s->gb = slices[i].gb;
+                    v->gb = slices[i].gb;
                     s->mb_y = slices[i].mby_start;
 
-                    v->pic_header_flag = get_bits1(&s->gb);
+                    v->pic_header_flag = get_bits1(&v->gb);
                     if (v->pic_header_flag) {
-                        if (ff_vc1_parse_frame_header_adv(v, &s->gb) < 0) {
+                        if (ff_vc1_parse_frame_header_adv(v, &v->gb) < 0) {
                             av_log(v->s.avctx, AV_LOG_ERROR, "Slice header damaged\n");
                             ret = AVERROR_INVALIDDATA;
                             if (avctx->err_recognition & AV_EF_EXPLODE)
@@ -1130,12 +1111,12 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                 goto err;
 
             // decode second field
-            s->gb = slices[n_slices1 + 1].gb;
+            v->gb = slices[n_slices1 + 1].gb;
             s->mb_y = slices[n_slices1 + 1].mby_start;
             s->picture_structure = PICT_TOP_FIELD + v->tff;
             v->second_field = 1;
             v->pic_header_flag = 0;
-            if (ff_vc1_parse_frame_header_adv(v, &s->gb) < 0) {
+            if (ff_vc1_parse_frame_header_adv(v, &v->gb) < 0) {
                 av_log(avctx, AV_LOG_ERROR, "parsing header for second field failed");
                 ret = AVERROR_INVALIDDATA;
                 goto err;
@@ -1160,12 +1141,12 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
                     goto err;
 
                 for (i = n_slices1 + 2; i < n_slices; i++) {
-                    s->gb = slices[i].gb;
+                    v->gb = slices[i].gb;
                     s->mb_y = slices[i].mby_start;
 
-                    v->pic_header_flag = get_bits1(&s->gb);
+                    v->pic_header_flag = get_bits1(&v->gb);
                     if (v->pic_header_flag) {
-                        if (ff_vc1_parse_frame_header_adv(v, &s->gb) < 0) {
+                        if (ff_vc1_parse_frame_header_adv(v, &v->gb) < 0) {
                             av_log(v->s.avctx, AV_LOG_ERROR, "Slice header damaged\n");
                             ret = AVERROR_INVALIDDATA;
                             if (avctx->err_recognition & AV_EF_EXPLODE)
@@ -1205,12 +1186,12 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
 
                 // and process the slices as additional slices afterwards
                 for (i = 0 ; i < n_slices; i++) {
-                    s->gb = slices[i].gb;
+                    v->gb = slices[i].gb;
                     s->mb_y = slices[i].mby_start;
 
-                    v->pic_header_flag = get_bits1(&s->gb);
+                    v->pic_header_flag = get_bits1(&v->gb);
                     if (v->pic_header_flag) {
-                        if (ff_vc1_parse_frame_header_adv(v, &s->gb) < 0) {
+                        if (ff_vc1_parse_frame_header_adv(v, &v->gb) < 0) {
                             av_log(v->s.avctx, AV_LOG_ERROR, "Slice header damaged\n");
                             ret = AVERROR_INVALIDDATA;
                             if (avctx->err_recognition & AV_EF_EXPLODE)
@@ -1265,16 +1246,16 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
             if (i) {
                 v->pic_header_flag = 0;
                 if (v->field_mode && i == n_slices1 + 2) {
-                    if ((header_ret = ff_vc1_parse_frame_header_adv(v, &s->gb)) < 0) {
+                    if ((header_ret = ff_vc1_parse_frame_header_adv(v, &v->gb)) < 0) {
                         av_log(v->s.avctx, AV_LOG_ERROR, "Field header damaged\n");
                         ret = AVERROR_INVALIDDATA;
                         if (avctx->err_recognition & AV_EF_EXPLODE)
                             goto err;
                         continue;
                     }
-                } else if (get_bits1(&s->gb)) {
+                } else if (get_bits1(&v->gb)) {
                     v->pic_header_flag = 1;
-                    if ((header_ret = ff_vc1_parse_frame_header_adv(v, &s->gb)) < 0) {
+                    if ((header_ret = ff_vc1_parse_frame_header_adv(v, &v->gb)) < 0) {
                         av_log(v->s.avctx, AV_LOG_ERROR, "Slice header damaged\n");
                         ret = AVERROR_INVALIDDATA;
                         if (avctx->err_recognition & AV_EF_EXPLODE)
@@ -1307,7 +1288,7 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
             }
             ff_vc1_decode_blocks(v);
             if (i != n_slices) {
-                s->gb = slices[i].gb;
+                v->gb = slices[i].gb;
             }
         }
         if (v->field_mode) {
@@ -1323,8 +1304,8 @@ static int vc1_decode_frame(AVCodecContext *avctx, AVFrame *pict,
             }
         }
         ff_dlog(s->avctx, "Consumed %i/%i bits\n",
-                get_bits_count(&s->gb), s->gb.size_in_bits);
-//  if (get_bits_count(&s->gb) > buf_size * 8)
+                get_bits_count(&v->gb), v->gb.size_in_bits);
+//  if (get_bits_count(&v->gb) > buf_size * 8)
 //      return -1;
         if(s->er.error_occurred && s->pict_type == AV_PICTURE_TYPE_B) {
             ret = AVERROR_INVALIDDATA;
@@ -1350,7 +1331,7 @@ image:
             goto err;
         }
 #if CONFIG_WMV3IMAGE_DECODER || CONFIG_VC1IMAGE_DECODER
-        if ((ret = vc1_decode_sprites(v, &s->gb)) < 0)
+        if ((ret = vc1_decode_sprites(v, &v->gb)) < 0)
             goto err;
 #endif
         if ((ret = av_frame_ref(pict, v->sprite_output_frame)) < 0)
@@ -1371,12 +1352,7 @@ image:
     }
 
 end:
-    av_free(buf2);
-    for (i = 0; i < n_slices; i++)
-        av_free(slices[i].buf);
-    av_free(slices);
-    return buf_size;
-
+    ret = buf_size;
 err:
     av_free(buf2);
     for (i = 0; i < n_slices; i++)
@@ -1412,6 +1388,9 @@ const FFCodec ff_vc1_decoder = {
 #endif
 #if CONFIG_VC1_NVDEC_HWACCEL
                         HWACCEL_NVDEC(vc1),
+#endif
+#if CONFIG_VC1_NVDEC_CUARRAY_HWACCEL
+                        HWACCEL_NVDEC_CUARRAY(vc1),
 #endif
 #if CONFIG_VC1_VAAPI_HWACCEL
                         HWACCEL_VAAPI(vc1),
@@ -1451,6 +1430,9 @@ const FFCodec ff_wmv3_decoder = {
 #endif
 #if CONFIG_WMV3_NVDEC_HWACCEL
                         HWACCEL_NVDEC(wmv3),
+#endif
+#if CONFIG_WMV3_NVDEC_CUARRAY_HWACCEL
+                        HWACCEL_NVDEC_CUARRAY(wmv3),
 #endif
 #if CONFIG_WMV3_VAAPI_HWACCEL
                         HWACCEL_VAAPI(wmv3),

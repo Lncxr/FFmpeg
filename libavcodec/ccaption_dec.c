@@ -23,6 +23,7 @@
 #include "avcodec.h"
 #include "ass.h"
 #include "codec_internal.h"
+#include "libavutil/attributes.h"
 #include "libavutil/opt.h"
 
 #define SCREEN_ROWS 15
@@ -107,14 +108,14 @@ enum cc_charset {
         ENTRY(0x23, "\u00da")                            \
         ENTRY(0x24, "\u00dc")                            \
         ENTRY(0x25, "\u00fc")                            \
-        ENTRY(0x26, "\u00b4")                            \
+        ENTRY(0x26, "\u2018")                            \
         ENTRY(0x27, "\u00a1")                            \
         ENTRY(0x28, "*")                                 \
-        ENTRY(0x29, "\u2018")                            \
-        ENTRY(0x2a, "-")                                 \
+        ENTRY(0x29, "'")                                 \
+        ENTRY(0x2a, "\u2014")                            \
         ENTRY(0x2b, "\u00a9")                            \
         ENTRY(0x2c, "\u2120")                            \
-        ENTRY(0x2d, "\u00b7")                            \
+        ENTRY(0x2d, "\u2022")                            \
         ENTRY(0x2e, "\u201c")                            \
         ENTRY(0x2f, "\u201d")                            \
         ENTRY(0x30, "\u00c0")                            \
@@ -309,7 +310,7 @@ static av_cold int close_decoder(AVCodecContext *avctx)
     return 0;
 }
 
-static void flush_decoder(AVCodecContext *avctx)
+static av_cold void flush_decoder(AVCodecContext *avctx)
 {
     CCaptionSubContext *ctx = avctx->priv_data;
     ctx->screen[0].row_used = 0;
@@ -814,7 +815,7 @@ static int process_cc608(CCaptionSubContext *ctx, uint8_t hi, uint8_t lo)
             break;
         case 0x2e:
             /* erase buffered (non displayed) memory */
-            // Only in realtime mode. In buffered mode, we re-use the inactive screen
+            // Only in realtime mode. In buffered mode, we reuse the inactive screen
             // for our own buffering.
             if (ctx->real_time) {
                 struct Screen *screen = ctx->screen + !ctx->active_screen;

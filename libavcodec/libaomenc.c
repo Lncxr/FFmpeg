@@ -24,6 +24,7 @@
  */
 
 #include <limits.h>
+#include <stdlib.h>
 
 #define AOM_DISABLE_CTRL_TYPECHECKS 1
 #include <aom/aom_encoder.h>
@@ -31,8 +32,9 @@
 
 #include "libavutil/avassert.h"
 #include "libavutil/base64.h"
-#include "libavutil/common.h"
 #include "libavutil/cpu.h"
+#include "libavutil/dict.h"
+#include "libavutil/hdr_dynamic_metadata.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/mathematics.h"
 #include "libavutil/mem.h"
@@ -42,13 +44,15 @@
 #include "av1.h"
 #include "avcodec.h"
 #include "bsf.h"
+#include "bytestream.h"
 #include "codec_internal.h"
 #include "dovi_rpu.h"
 #include "encode.h"
 #include "internal.h"
+#include "itut35.h"
 #include "libaom.h"
-#include "packet_internal.h"
 #include "profiles.h"
+#include "qpfile_parser.h"
 
 /*
  * Portion of struct aom_codec_cx_pkt from aom_encoder.h.
@@ -68,12 +72,21 @@ struct FrameListData {
     struct FrameListData *next;
 };
 
+/* libaom 3.15.3 applies ROI maps only in realtime usage at cpu-used >= 7
+ * without lookahead (measured: lower speeds, good usage and a nonzero
+ * lag-in-frames ignore the map content). */
+#define QPFILE_AOM_USAGE_REALTIME 1 /* AOM_USAGE_REALTIME */
+#define QPFILE_AOM_MIN_CPU_USED   7
+
 typedef struct AOMEncoderContext {
     AVClass *class;
     AVBSFContext *bsf;
     DOVIContext dovi;
     struct aom_codec_ctx encoder;
+    struct aom_codec_enc_cfg enccfg;
     struct aom_image rawimg;
+    aom_codec_flags_t flags;
+    aom_img_fmt_t img_fmt;
     struct aom_fixed_buf twopass_stats;
     unsigned twopass_stats_size;
     struct FrameListData *coded_frame_list;
@@ -106,6 +119,35 @@ typedef struct AOMEncoderContext {
     int enable_global_motion;
     int enable_intrabc;
     int enable_restoration;
+    char *qpfile_path;
+
+    /* qpfile -> libaom AOME_SET_ROI_MAP ROI map.
+     * Populated by ff_qpfile_load() in aom_init() when qpfile_path is set,
+     * consumed per-frame in aom_encode(), released in aom_free().
+     *
+     * libaom requires the segment-id map to match its mode-info grid
+     * exactly: rows == mi_rows, cols == mi_cols (4x4-luma cells; see
+     * av1/encoder/encoder.c::av1_set_roi_map). The qpfile rows are at
+     * 16x16-MB granularity, so each MB cell expands into a 4x4 block of
+     * mi cells. delta_q[8] holds up to AOM_MAX_SEGMENTS distinct QP
+     * deltas; per-frame qp_offsets are quantised into <=8 segment ids
+     * (uniform binning when more distinct values than segments exist).
+     *
+     * roi_seg_map is allocated once at the encoder grid size; libaom
+     * deep-copies it on every aom_codec_control() call, so the buffer
+     * can be reused across frames.
+     */
+    FFQpFile qpfile;
+    int            qpfile_loaded;
+    uint8_t       *roi_seg_map;
+    unsigned int   roi_mi_rows;
+    unsigned int   roi_mi_cols;
+    unsigned int   roi_input_frame;  /* input frames seen: the qpfile's frame index */
+    const FFQpFrame *roi_qf;          /* record the cached map was built from */
+    int            roi_cached;        /* roi_qf, roi_seg_q and roi_n_seg are valid */
+    int            roi_seg_q[AOM_MAX_SEGMENTS];
+    unsigned int   roi_n_seg;
+
     int usage;
     int tune;
     int still_picture;
@@ -239,7 +281,7 @@ static av_cold void dump_enc_cfg(AVCodecContext *avctx,
            width, "g_pass:",            cfg->g_pass,
            width, "g_lag_in_frames:",   cfg->g_lag_in_frames);
     av_log(avctx, level, "rate control settings\n"
-                         "  %*s%u\n  %*s%d\n  %*s%p(%"SIZE_SPECIFIER")\n  %*s%u\n",
+                         "  %*s%u\n  %*s%d\n  %*s%p(%zu)\n  %*s%u\n",
            width, "rc_dropframe_thresh:", cfg->rc_dropframe_thresh,
            width, "rc_end_usage:",        cfg->rc_end_usage,
            width, "rc_twopass_stats_in:", cfg->rc_twopass_stats_in.buf, cfg->rc_twopass_stats_in.sz,
@@ -302,11 +344,7 @@ static av_cold void free_frame_list(struct FrameListData *list)
 }
 
 static av_cold int codecctl_int(AVCodecContext *avctx,
-#ifdef UENUM1BYTE
-                                aome_enc_control_id id,
-#else
-                                enum aome_enc_control_id id,
-#endif
+                                int id,
                                 int val)
 {
     AOMContext *ctx = avctx->priv_data;
@@ -328,15 +366,103 @@ static av_cold int codecctl_int(AVCodecContext *avctx,
     return 0;
 }
 
+static int add_hdr_plus(AVCodecContext *avctx, struct aom_image *img, const AVFrame *frame)
+{
+    // Check for HDR10+
+    AVFrameSideData *side_data =
+        av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+    if (!side_data)
+        return 0;
+
+    size_t payload_size;
+    AVDynamicHDRPlus *hdr_plus = (AVDynamicHDRPlus *)side_data->buf->data;
+    int res = av_dynamic_hdr_plus_to_t35(hdr_plus, NULL, &payload_size);
+    if (res < 0) {
+        log_encoder_error(avctx, "Error finding the size of HDR10+");
+        return res;
+    }
+
+    uint8_t *hdr_plus_buf;
+    // Extra bytes for the country code, provider code, provider oriented code and app id.
+    const size_t hdr_plus_buf_size = payload_size + 6;
+    hdr_plus_buf = av_malloc(hdr_plus_buf_size);
+    if (!hdr_plus_buf)
+        return AVERROR(ENOMEM);
+
+    uint8_t *payload = hdr_plus_buf;
+    // See "HDR10+ AV1 Metadata Handling Specification" v1.0.1, Section 2.1.
+    bytestream_put_byte(&payload, ITU_T_T35_COUNTRY_CODE_US);
+    bytestream_put_be16(&payload, ITU_T_T35_PROVIDER_CODE_SAMSUNG);
+    bytestream_put_be16(&payload, 0x0001); // provider_oriented_code
+    bytestream_put_byte(&payload, 0x04);   // application_identifier
+
+    res = av_dynamic_hdr_plus_to_t35(hdr_plus, &payload, &payload_size);
+    if (res < 0) {
+        av_free(hdr_plus_buf);
+        log_encoder_error(avctx, "Error encoding HDR10+ from side data");
+        return res;
+    }
+
+    res = aom_img_add_metadata(img, OBU_METADATA_TYPE_ITUT_T35,
+                               hdr_plus_buf, hdr_plus_buf_size, AOM_MIF_ANY_FRAME);
+    av_free(hdr_plus_buf);
+    if (res < 0) {
+        log_encoder_error(avctx, "Error adding HDR10+ to aom_img");
+        return res;
+    }
+    return 0;
+}
+
+static int add_hdr_smpte2094_app5(AVCodecContext *avctx, struct aom_image *img,
+                                  const AVFrame *frame)
+{
+    AVFrameSideData *side_data =
+        av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_SMPTE_2094_APP5);
+    if (!side_data)
+        return 0;
+
+    size_t payload_size;
+    AVDynamicHDRSmpte2094App5 *hdr = (AVDynamicHDRSmpte2094App5 *)side_data->buf->data;
+    int res = av_dynamic_hdr_smpte2094_app5_to_t35(hdr, NULL, &payload_size);
+    if (res < 0) {
+        log_encoder_error(avctx, "Error finding the size of HDR SMPTE-2094-50");
+        return res;
+    }
+
+    uint8_t *hdr_buf;
+    // Extra bytes for the country code, provider code, provider oriented code.
+    const size_t hdr_buf_size = payload_size + 5;
+    hdr_buf = av_malloc(hdr_buf_size);
+    if (!hdr_buf)
+        return AVERROR(ENOMEM);
+
+    uint8_t *payload = hdr_buf;
+    bytestream_put_byte(&payload, ITU_T_T35_COUNTRY_CODE_US);
+    bytestream_put_be16(&payload, ITU_T_T35_PROVIDER_CODE_SMPTE);
+    bytestream_put_be16(&payload, 0x0001); // provider_oriented_code
+
+    res = av_dynamic_hdr_smpte2094_app5_to_t35(hdr, &payload, &payload_size);
+    if (res < 0) {
+        av_free(hdr_buf);
+        log_encoder_error(avctx, "Error encoding HDR SMPTE-2094-50 from side data");
+        return res;
+    }
+
+    res = aom_img_add_metadata(img, OBU_METADATA_TYPE_ITUT_T35,
+                               hdr_buf, hdr_buf_size, AOM_MIF_ANY_FRAME);
+    av_free(hdr_buf);
+    if (res < 0) {
+        log_encoder_error(avctx, "Error adding HDR SMPTE-2094-50 to aom_img");
+        return res;
+    }
+    return 0;
+}
+
 #if defined(AOM_CTRL_AV1E_GET_NUM_OPERATING_POINTS) && \
     defined(AOM_CTRL_AV1E_GET_SEQ_LEVEL_IDX) && \
     defined(AOM_CTRL_AV1E_GET_TARGET_SEQ_LEVEL_IDX)
 static av_cold int codecctl_intp(AVCodecContext *avctx,
-#ifdef UENUM1BYTE
-                                 aome_enc_control_id id,
-#else
-                                 enum aome_enc_control_id id,
-#endif
+                                 int id,
                                  int* ptr)
 {
     AOMContext *ctx = avctx->priv_data;
@@ -344,27 +470,23 @@ static av_cold int codecctl_intp(AVCodecContext *avctx,
     int width = -30;
     int res;
 
-    snprintf(buf, sizeof(buf), "%s:", ctlidstr[id]);
-    av_log(avctx, AV_LOG_DEBUG, "  %*s%d\n", width, buf, *ptr);
-
     res = aom_codec_control(&ctx->encoder, id, ptr);
     if (res != AOM_CODEC_OK) {
-        snprintf(buf, sizeof(buf), "Failed to set %s codec control",
+        snprintf(buf, sizeof(buf), "Failed to get %s codec control",
                  ctlidstr[id]);
         log_encoder_error(avctx, buf);
         return AVERROR(EINVAL);
     }
+
+    snprintf(buf, sizeof(buf), "%s:", ctlidstr[id]);
+    av_log(avctx, AV_LOG_DEBUG, "  %*s%d\n", width, buf, *ptr);
 
     return 0;
 }
 #endif
 
 static av_cold int codecctl_imgp(AVCodecContext *avctx,
-#ifdef UENUM1BYTE
-                                 aome_enc_control_id id,
-#else
-                                 enum aome_enc_control_id id,
-#endif
+                                 int id,
                                  struct aom_image *img)
 {
     AOMContext *ctx = avctx->priv_data;
@@ -422,6 +544,17 @@ static av_cold int aom_free(AVCodecContext *avctx)
 
     aom_codec_destroy(&ctx->encoder);
     aom_img_remove_metadata(&ctx->rawimg);
+    if (ctx->qpfile_loaded) {
+        ff_qpfile_free(&ctx->qpfile);
+        ctx->qpfile_loaded = 0;
+    }
+    av_freep(&ctx->roi_seg_map);
+    ctx->roi_mi_rows = 0;
+    ctx->roi_mi_cols = 0;
+    ctx->roi_input_frame = 0;
+    ctx->roi_qf = NULL;
+    ctx->roi_cached = 0;
+    ctx->roi_n_seg = 0;
     av_freep(&ctx->twopass_stats.buf);
     av_freep(&avctx->stats_out);
     free_frame_list(ctx->coded_frame_list);
@@ -434,13 +567,12 @@ static int set_pix_fmt(AVCodecContext *avctx, aom_codec_caps_t codec_caps,
                        struct aom_codec_enc_cfg *enccfg, aom_codec_flags_t *flags,
                        aom_img_fmt_t *img_fmt)
 {
-    AOMContext av_unused *ctx = avctx->priv_data;
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(avctx->pix_fmt);
     enccfg->g_bit_depth = enccfg->g_input_bit_depth = desc->comp[0].depth;
     switch (avctx->pix_fmt) {
     case AV_PIX_FMT_GRAY8:
         enccfg->monochrome = 1;
-        /* Fall-through */
+        av_fallthrough;
     case AV_PIX_FMT_YUV420P:
         enccfg->g_profile = AV_PROFILE_AV1_MAIN;
         *img_fmt = AOM_IMG_FMT_I420;
@@ -457,7 +589,7 @@ static int set_pix_fmt(AVCodecContext *avctx, aom_codec_caps_t codec_caps,
     case AV_PIX_FMT_GRAY10:
     case AV_PIX_FMT_GRAY12:
         enccfg->monochrome = 1;
-        /* Fall-through */
+        av_fallthrough;
     case AV_PIX_FMT_YUV420P10:
     case AV_PIX_FMT_YUV420P12:
         if (codec_caps & AOM_CODEC_CAP_HIGHBITDEPTH) {
@@ -675,7 +807,6 @@ static int choose_tiling(AVCodecContext *avctx,
     return 0;
 }
 
-
 static const struct {
     int aom_enum;
     unsigned offset;
@@ -715,28 +846,54 @@ static const struct {
     { AV1E_SET_ENABLE_SMOOTH_INTERINTRA,  OFFSET(enable_smooth_interintra) },
 };
 
-static av_cold int aom_init(AVCodecContext *avctx,
-                            const struct aom_codec_iface *iface)
+/* Return the cpu-used value libaom runs with: an aom-params entry wins over -cpu-used. */
+static int qpfile_aom_cpu_used(const AOMContext *ctx)
+{
+    const AVDictionaryEntry *en = av_dict_get(ctx->aom_params, "cpu-used",
+                                              NULL, AV_DICT_MATCH_CASE);
+    char *end;
+    long v;
+
+    if (!en)
+        return ctx->cpu_used;
+    v = strtol(en->value, &end, 10);
+    return end == en->value ? ctx->cpu_used : (int)av_clip64(v, INT_MIN, INT_MAX);
+}
+
+#if HAVE_STRUCT_AOM_ROI_MAP_REF_FRAME
+/* Load the QP file and check its grid, returning 0 or a negative error code. */
+static av_cold int load_qpfile(AVCodecContext *avctx)
 {
     AOMContext *ctx = avctx->priv_data;
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(avctx->pix_fmt);
-    struct aom_codec_enc_cfg enccfg = { 0 };
-    aom_codec_flags_t flags =
-        (avctx->flags & AV_CODEC_FLAG_PSNR) ? AOM_CODEC_USE_PSNR : 0;
+    int ret = ff_qpfile_load(avctx, ctx->qpfile_path, &ctx->qpfile);
+
+    if (ret < 0) {
+        av_log(avctx, AV_LOG_ERROR, "cannot read qpfile %s: %s\n",
+               ctx->qpfile_path, av_err2str(ret));
+        return ret;
+    }
+    ctx->qpfile_loaded = 1;
+    return ff_qpfile_check_grid(avctx, "libaom", &ctx->qpfile,
+                                avctx->width, avctx->height);
+}
+#endif
+
+static av_cold int aom_config(AVCodecContext *avctx,
+                              const struct aom_codec_iface *iface)
+{
+    AOMContext *ctx = avctx->priv_data;
     int res;
-    aom_img_fmt_t img_fmt;
     aom_codec_caps_t codec_caps = aom_codec_get_caps(iface);
 
-    av_log(avctx, AV_LOG_INFO, "%s\n", aom_codec_version_str());
-    av_log(avctx, AV_LOG_VERBOSE, "%s\n", aom_codec_build_config());
+    ctx->flags = (avctx->flags & AV_CODEC_FLAG_PSNR) ? AOM_CODEC_USE_PSNR : 0;
 
-    if ((res = aom_codec_enc_config_default(iface, &enccfg, ctx->usage)) != AOM_CODEC_OK) {
+    if ((res = aom_codec_enc_config_default(iface, &ctx->enccfg, ctx->usage)) != AOM_CODEC_OK) {
         av_log(avctx, AV_LOG_ERROR, "Failed to get config: %s\n",
                aom_codec_err_to_string(res));
         return AVERROR(EINVAL);
     }
 
-    if (set_pix_fmt(avctx, codec_caps, &enccfg, &flags, &img_fmt))
+    if (set_pix_fmt(avctx, codec_caps, &ctx->enccfg, &ctx->flags, &ctx->img_fmt))
         return AVERROR(EINVAL);
 
     if(!avctx->bit_rate)
@@ -745,39 +902,30 @@ static av_cold int aom_init(AVCodecContext *avctx,
             return AVERROR(EINVAL);
         }
 
-    dump_enc_cfg(avctx, &enccfg, AV_LOG_DEBUG);
-
-    enccfg.g_w            = avctx->width;
-    enccfg.g_h            = avctx->height;
-    enccfg.g_timebase.num = avctx->time_base.num;
-    enccfg.g_timebase.den = avctx->time_base.den;
-    enccfg.g_threads      =
+    ctx->enccfg.g_w            = avctx->width;
+    ctx->enccfg.g_h            = avctx->height;
+    ctx->enccfg.g_timebase.num = avctx->time_base.num;
+    ctx->enccfg.g_timebase.den = avctx->time_base.den;
+    ctx->enccfg.g_threads      =
         FFMIN(avctx->thread_count ? avctx->thread_count : av_cpu_count(), 64);
 
     if (ctx->lag_in_frames >= 0)
-        enccfg.g_lag_in_frames = ctx->lag_in_frames;
-
-    if (avctx->flags & AV_CODEC_FLAG_PASS1)
-        enccfg.g_pass = AOM_RC_FIRST_PASS;
-    else if (avctx->flags & AV_CODEC_FLAG_PASS2)
-        enccfg.g_pass = AOM_RC_LAST_PASS;
-    else
-        enccfg.g_pass = AOM_RC_ONE_PASS;
+        ctx->enccfg.g_lag_in_frames = ctx->lag_in_frames;
 
     if (avctx->rc_min_rate == avctx->rc_max_rate &&
         avctx->rc_min_rate == avctx->bit_rate && avctx->bit_rate) {
-        enccfg.rc_end_usage = AOM_CBR;
+        ctx->enccfg.rc_end_usage = AOM_CBR;
     } else if (ctx->crf >= 0) {
-        enccfg.rc_end_usage = AOM_CQ;
+        ctx->enccfg.rc_end_usage = AOM_CQ;
         if (!avctx->bit_rate)
-            enccfg.rc_end_usage = AOM_Q;
+            ctx->enccfg.rc_end_usage = AOM_Q;
     }
 
     if (avctx->bit_rate) {
-        enccfg.rc_target_bitrate = av_rescale_rnd(avctx->bit_rate, 1, 1000,
+        ctx->enccfg.rc_target_bitrate = av_rescale_rnd(avctx->bit_rate, 1, 1000,
                                                   AV_ROUND_NEAR_INF);
-    } else if (enccfg.rc_end_usage != AOM_Q) {
-        enccfg.rc_end_usage = AOM_Q;
+    } else if (ctx->enccfg.rc_end_usage != AOM_Q) {
+        ctx->enccfg.rc_end_usage = AOM_Q;
         ctx->crf = 32;
         av_log(avctx, AV_LOG_WARNING,
                "Neither bitrate nor constrained quality specified, using default CRF of %d\n",
@@ -785,95 +933,65 @@ static av_cold int aom_init(AVCodecContext *avctx,
     }
 
     if (avctx->qmin >= 0)
-        enccfg.rc_min_quantizer = avctx->qmin;
+        ctx->enccfg.rc_min_quantizer = avctx->qmin;
     if (avctx->qmax >= 0) {
-        enccfg.rc_max_quantizer = avctx->qmax;
+        ctx->enccfg.rc_max_quantizer = avctx->qmax;
     } else if (!ctx->crf) {
-        enccfg.rc_max_quantizer = 0;
+        ctx->enccfg.rc_max_quantizer = 0;
     }
 
-    if (enccfg.rc_end_usage == AOM_CQ || enccfg.rc_end_usage == AOM_Q) {
-        if (ctx->crf < enccfg.rc_min_quantizer || ctx->crf > enccfg.rc_max_quantizer) {
+    if (ctx->enccfg.rc_end_usage == AOM_CQ || ctx->enccfg.rc_end_usage == AOM_Q) {
+        if (ctx->crf < ctx->enccfg.rc_min_quantizer || ctx->crf > ctx->enccfg.rc_max_quantizer) {
             av_log(avctx, AV_LOG_ERROR,
                    "CQ level %d must be between minimum and maximum quantizer value (%d-%d)\n",
-                   ctx->crf, enccfg.rc_min_quantizer, enccfg.rc_max_quantizer);
+                   ctx->crf, ctx->enccfg.rc_min_quantizer, ctx->enccfg.rc_max_quantizer);
             return AVERROR(EINVAL);
         }
     }
 
-    enccfg.rc_dropframe_thresh = ctx->drop_threshold;
+    ctx->enccfg.rc_dropframe_thresh = ctx->drop_threshold;
 
     // 0-100 (0 => CBR, 100 => VBR)
-    enccfg.rc_2pass_vbr_bias_pct       = round(avctx->qcompress * 100);
+    ctx->enccfg.rc_2pass_vbr_bias_pct       = round(avctx->qcompress * 100);
     if (ctx->minsection_pct >= 0)
-        enccfg.rc_2pass_vbr_minsection_pct = ctx->minsection_pct;
+        ctx->enccfg.rc_2pass_vbr_minsection_pct = ctx->minsection_pct;
     else if (avctx->bit_rate)
-        enccfg.rc_2pass_vbr_minsection_pct =
+        ctx->enccfg.rc_2pass_vbr_minsection_pct =
             avctx->rc_min_rate * 100LL / avctx->bit_rate;
     if (ctx->maxsection_pct >= 0)
-        enccfg.rc_2pass_vbr_maxsection_pct = ctx->maxsection_pct;
+        ctx->enccfg.rc_2pass_vbr_maxsection_pct = ctx->maxsection_pct;
     else if (avctx->rc_max_rate)
-        enccfg.rc_2pass_vbr_maxsection_pct =
+        ctx->enccfg.rc_2pass_vbr_maxsection_pct =
             avctx->rc_max_rate * 100LL / avctx->bit_rate;
 
     if (avctx->rc_buffer_size)
-        enccfg.rc_buf_sz =
+        ctx->enccfg.rc_buf_sz =
             avctx->rc_buffer_size * 1000LL / avctx->bit_rate;
     if (avctx->rc_initial_buffer_occupancy)
-        enccfg.rc_buf_initial_sz =
+        ctx->enccfg.rc_buf_initial_sz =
             avctx->rc_initial_buffer_occupancy * 1000LL / avctx->bit_rate;
-    enccfg.rc_buf_optimal_sz = enccfg.rc_buf_sz * 5 / 6;
+    ctx->enccfg.rc_buf_optimal_sz = ctx->enccfg.rc_buf_sz * 5 / 6;
 
     if (ctx->rc_undershoot_pct >= 0)
-        enccfg.rc_undershoot_pct = ctx->rc_undershoot_pct;
+        ctx->enccfg.rc_undershoot_pct = ctx->rc_undershoot_pct;
     if (ctx->rc_overshoot_pct >= 0)
-        enccfg.rc_overshoot_pct = ctx->rc_overshoot_pct;
+        ctx->enccfg.rc_overshoot_pct = ctx->rc_overshoot_pct;
 
     // _enc_init() will balk if kf_min_dist differs from max w/AOM_KF_AUTO
     if (avctx->keyint_min >= 0 && avctx->keyint_min == avctx->gop_size)
-        enccfg.kf_min_dist = avctx->keyint_min;
+        ctx->enccfg.kf_min_dist = avctx->keyint_min;
     if (avctx->gop_size >= 0)
-        enccfg.kf_max_dist = avctx->gop_size;
-
-    if (enccfg.g_pass == AOM_RC_FIRST_PASS)
-        enccfg.g_lag_in_frames = 0;
-    else if (enccfg.g_pass == AOM_RC_LAST_PASS) {
-        int decode_size, ret;
-
-        if (!avctx->stats_in) {
-            av_log(avctx, AV_LOG_ERROR, "No stats file for second pass\n");
-            return AVERROR_INVALIDDATA;
-        }
-
-        ctx->twopass_stats.sz = strlen(avctx->stats_in) * 3 / 4;
-        ret                   = av_reallocp(&ctx->twopass_stats.buf, ctx->twopass_stats.sz);
-        if (ret < 0) {
-            av_log(avctx, AV_LOG_ERROR,
-                   "Stat buffer alloc (%"SIZE_SPECIFIER" bytes) failed\n",
-                   ctx->twopass_stats.sz);
-            ctx->twopass_stats.sz = 0;
-            return ret;
-        }
-        decode_size = av_base64_decode(ctx->twopass_stats.buf, avctx->stats_in,
-                                       ctx->twopass_stats.sz);
-        if (decode_size < 0) {
-            av_log(avctx, AV_LOG_ERROR, "Stat buffer decode failed\n");
-            return AVERROR_INVALIDDATA;
-        }
-
-        ctx->twopass_stats.sz      = decode_size;
-        enccfg.rc_twopass_stats_in = ctx->twopass_stats;
-    }
+        ctx->enccfg.kf_max_dist = avctx->gop_size;
 
     /* 0-3: For non-zero values the encoder increasingly optimizes for reduced
      * complexity playback on low powered devices at the expense of encode
      * quality. */
     if (avctx->profile != AV_PROFILE_UNKNOWN)
-        enccfg.g_profile = avctx->profile;
+        ctx->enccfg.g_profile = avctx->profile;
 
-    enccfg.g_error_resilient = ctx->error_resilient;
+    ctx->enccfg.g_error_resilient = ctx->error_resilient;
 
-    res = choose_tiling(avctx, &enccfg);
+    res = choose_tiling(avctx, &ctx->enccfg);
     if (res < 0)
         return res;
 
@@ -881,22 +999,22 @@ static av_cold int aom_init(AVCodecContext *avctx,
         // Set the maximum number of frames to 1. This will let libaom set
         // still_picture and reduced_still_picture_header to 1 in the Sequence
         // Header as required by AVIF still images.
-        enccfg.g_limit = 1;
+        ctx->enccfg.g_limit = 1;
         // Reduce memory usage for still images.
-        enccfg.g_lag_in_frames = 0;
+        ctx->enccfg.g_lag_in_frames = 0;
         // All frames will be key frames.
-        enccfg.kf_max_dist = 0;
-        enccfg.kf_mode = AOM_KF_DISABLED;
+        ctx->enccfg.kf_max_dist = 0;
+        ctx->enccfg.kf_mode = AOM_KF_DISABLED;
     }
 
-    /* Construct Encoder Context */
-    res = aom_codec_enc_init(&ctx->encoder, iface, &enccfg, flags);
-    if (res != AOM_CODEC_OK) {
-        dump_enc_cfg(avctx, &enccfg, AV_LOG_WARNING);
-        log_encoder_error(avctx, "Failed to initialize encoder");
-        return AVERROR(EINVAL);
-    }
-    dump_enc_cfg(avctx, &enccfg, AV_LOG_DEBUG);
+    return 0;
+}
+
+static av_cold int aom_codecctl(AVCodecContext *avctx)
+{
+    AOMContext *ctx = avctx->priv_data;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(avctx->pix_fmt);
+    aom_codec_caps_t codec_caps = aom_codec_get_caps(ctx->encoder.iface);
 
     // codec control failures are currently treated only as warnings
     av_log(avctx, AV_LOG_DEBUG, "aom_codec_control\n");
@@ -963,11 +1081,127 @@ static av_cold int aom_init(AVCodecContext *avctx,
 #endif
 
     // provide dummy value to initialize wrapper, values will be updated each _encode()
-    aom_img_wrap(&ctx->rawimg, img_fmt, avctx->width, avctx->height, 1,
+    aom_img_wrap(&ctx->rawimg, ctx->img_fmt, avctx->width, avctx->height, 1,
                  (unsigned char*)1);
 
     if (codec_caps & AOM_CODEC_CAP_HIGHBITDEPTH)
-        ctx->rawimg.bit_depth = enccfg.g_bit_depth;
+        ctx->rawimg.bit_depth = ctx->enccfg.g_bit_depth;
+
+    return 0;
+}
+
+static av_cold int aom_init(AVCodecContext *avctx,
+                            const struct aom_codec_iface *iface)
+{
+    AOMContext *ctx = avctx->priv_data;
+    int res;
+
+    av_log(avctx, AV_LOG_INFO, "%s\n", aom_codec_version_str());
+    av_log(avctx, AV_LOG_VERBOSE, "%s\n", aom_codec_build_config());
+
+    res = aom_config(avctx, iface);
+    if (res < 0)
+        return res;
+
+    if (avctx->flags & AV_CODEC_FLAG_PASS1)
+        ctx->enccfg.g_pass = AOM_RC_FIRST_PASS;
+    else if (avctx->flags & AV_CODEC_FLAG_PASS2)
+        ctx->enccfg.g_pass = AOM_RC_LAST_PASS;
+    else
+        ctx->enccfg.g_pass = AOM_RC_ONE_PASS;
+
+    if (ctx->enccfg.g_pass == AOM_RC_FIRST_PASS)
+        ctx->enccfg.g_lag_in_frames = 0;
+    else if (ctx->enccfg.g_pass == AOM_RC_LAST_PASS) {
+        int decode_size, ret;
+
+        if (!avctx->stats_in) {
+            av_log(avctx, AV_LOG_ERROR, "No stats file for second pass\n");
+            return AVERROR_INVALIDDATA;
+        }
+
+        ctx->twopass_stats.sz = strlen(avctx->stats_in) * 3 / 4;
+        ret                   = av_reallocp(&ctx->twopass_stats.buf, ctx->twopass_stats.sz);
+        if (ret < 0) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "Stat buffer alloc (%zu bytes) failed\n",
+                   ctx->twopass_stats.sz);
+            ctx->twopass_stats.sz = 0;
+            return ret;
+        }
+        decode_size = av_base64_decode(ctx->twopass_stats.buf, avctx->stats_in,
+                                       ctx->twopass_stats.sz);
+        if (decode_size < 0) {
+            av_log(avctx, AV_LOG_ERROR, "Stat buffer decode failed\n");
+            return AVERROR_INVALIDDATA;
+        }
+
+        ctx->twopass_stats.sz      = decode_size;
+        ctx->enccfg.rc_twopass_stats_in = ctx->twopass_stats;
+    }
+
+    /* Construct Encoder Context */
+    res = aom_codec_enc_init(&ctx->encoder, iface, &ctx->enccfg, ctx->flags);
+    if (res != AOM_CODEC_OK) {
+        dump_enc_cfg(avctx, &ctx->enccfg, AV_LOG_WARNING);
+        log_encoder_error(avctx, "Failed to initialize encoder");
+        return AVERROR(EINVAL);
+    }
+    dump_enc_cfg(avctx, &ctx->enccfg, AV_LOG_DEBUG);
+
+    res = aom_codecctl(avctx);
+    if (res < 0)
+        return res;
+
+    if (ctx->qpfile_path && *ctx->qpfile_path) {
+#if HAVE_STRUCT_AOM_ROI_MAP_REF_FRAME
+        if (avctx->flags & (AV_CODEC_FLAG_PASS1 | AV_CODEC_FLAG_PASS2)) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "qpfile needs one-pass encoding: libaom applies "
+                   "ROI maps only without recode.\n");
+            return AVERROR(EINVAL);
+        }
+        if (ctx->usage != QPFILE_AOM_USAGE_REALTIME ||
+            qpfile_aom_cpu_used(ctx) < QPFILE_AOM_MIN_CPU_USED) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "qpfile with libaom-av1 requires -usage realtime and cpu-used >= 7, "
+                   "also when set through aom-params; libaom applies ROI maps only in "
+                   "realtime usage at speed 7 or more.\n");
+            return AVERROR(EINVAL);
+        }
+        if (ctx->enccfg.g_lag_in_frames) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "qpfile with libaom-av1 needs -lag-in-frames 0; "
+                   "libaom ignores ROI maps with lookahead.\n");
+            return AVERROR(EINVAL);
+        }
+        res = load_qpfile(avctx);
+        if (res < 0)
+            return res;
+        /* libaom's segmentation map is sized at the mode-info grid:
+         * size_in_mi(x) == ALIGN_POWER_OF_TWO(x, 3) >> MI_SIZE_LOG2,
+         * i.e. each dim aligned up to a multiple of 8 px and divided
+         * by 4. Mirror that here so av1_set_roi_map's (rows, cols)
+         * equality check passes. */
+        ctx->roi_mi_cols = ((unsigned)((avctx->width  + 7) & ~7)) >> 2;
+        ctx->roi_mi_rows = ((unsigned)((avctx->height + 7) & ~7)) >> 2;
+        ctx->roi_seg_map = av_calloc((size_t)ctx->roi_mi_rows *
+                                         ctx->roi_mi_cols,
+                                     sizeof(*ctx->roi_seg_map));
+        if (!ctx->roi_seg_map)
+            return AVERROR(ENOMEM);
+        av_log(avctx, AV_LOG_VERBOSE,
+               "qpfile=%s loaded (frames=%u, %ux%u qpfile blocks "
+               "-> %ux%u mi grid).\n",
+               ctx->qpfile_path, ctx->qpfile.frame_count,
+               ctx->qpfile.block_cols, ctx->qpfile.block_rows,
+               ctx->roi_mi_cols, ctx->roi_mi_rows);
+#else
+        av_log(avctx, AV_LOG_ERROR,
+               "qpfile needs libaom 3.13.0 or newer.\n");
+        return AVERROR(ENOSYS);
+#endif
+    }
 
     ctx->dovi.logctx = avctx;
     if ((res = ff_dovi_configure(&ctx->dovi, avctx)) < 0)
@@ -999,8 +1233,8 @@ static av_cold int aom_init(AVCodecContext *avctx,
     if (!cpb_props)
         return AVERROR(ENOMEM);
 
-    if (enccfg.rc_end_usage == AOM_CBR ||
-        enccfg.g_pass != AOM_RC_ONE_PASS) {
+    if (ctx->enccfg.rc_end_usage == AOM_CBR ||
+        ctx->enccfg.g_pass != AOM_RC_ONE_PASS) {
         cpb_props->max_bitrate = avctx->rc_max_rate;
         cpb_props->min_bitrate = avctx->rc_min_rate;
         cpb_props->avg_bitrate = avctx->bit_rate;
@@ -1040,11 +1274,11 @@ static int storeframe(AVCodecContext *avctx, struct FrameListData *cx_frame,
                       AVPacket *pkt)
 {
     AOMContext *ctx = avctx->priv_data;
-    int av_unused pict_type;
+    enum AVPictureType pict_type;
     int ret = ff_get_encode_buffer(avctx, pkt, cx_frame->sz, 0);
     if (ret < 0) {
         av_log(avctx, AV_LOG_ERROR,
-               "Error getting output packet of size %"SIZE_SPECIFIER".\n", cx_frame->sz);
+               "Error getting output packet of size %zu.\n", cx_frame->sz);
         return ret;
     }
     memcpy(pkt->data, cx_frame->buf, pkt->size);
@@ -1060,8 +1294,8 @@ static int storeframe(AVCodecContext *avctx, struct FrameListData *cx_frame,
         pict_type = AV_PICTURE_TYPE_P;
     }
 
-    ff_side_data_set_encoder_stats(pkt, 0, cx_frame->sse + 1,
-                                   cx_frame->have_sse ? 3 : 0, pict_type);
+    ff_encode_add_stats_side_data(pkt, 0, cx_frame->sse + 1,
+                                  cx_frame->have_sse ? 3 : 0, pict_type);
 
     if (cx_frame->have_sse) {
         int i;
@@ -1143,7 +1377,7 @@ static int queue_frames(AVCodecContext *avctx, AVPacket *pkt_out)
 
                 if (!cx_frame->buf) {
                     av_log(avctx, AV_LOG_ERROR,
-                           "Data buffer alloc (%"SIZE_SPECIFIER" bytes) failed\n",
+                           "Data buffer alloc (%zu bytes) failed\n",
                            cx_frame->sz);
                     av_freep(&cx_frame);
                     return AVERROR(ENOMEM);
@@ -1221,6 +1455,118 @@ static enum AVPixelFormat aomfmt_to_pixfmt(struct aom_image *img)
     return AV_PIX_FMT_NONE;
 }
 
+#if HAVE_STRUCT_AOM_ROI_MAP_REF_FRAME
+/* libaom-av1 ROI map helpers. Convert one FFQpFrame into a
+ * libaom aom_roi_map_t whose (rows, cols, roi_map, delta_q) match the
+ * encoder's mode-info grid (4x4-luma cells).
+ *
+ * Quantisation: per-MB qp_offsets are clipped to [-12, +12] by the
+ * shared parser. Per frame, we discover the actual value range and
+ * emit one segment per distinct value when there are at most
+ * AOM_MAX_SEGMENTS of them, or do uniform linear binning across the span
+ * (lossy: each MB rounds to its nearest segment QP). Each frame's map is
+ * built through a 25-entry offset lookup table and reused while the same
+ * record applies. */
+
+#define QPFILE_AOM_MAX_SEGMENTS  AOM_MAX_SEGMENTS  /* 8, see aomcx.h */
+#define QPFILE_AOM_MI_PER_MB     4                 /* 16 px MB / 4 px mi */
+
+/* Give each mode-info cell the segment nearest its macroblock's QP offset. */
+static void qpfile_aom_paint_seg_map(const FFQpFrame *qf,
+                                     uint8_t *seg_map,
+                                     unsigned mi_rows, unsigned mi_cols,
+                                     const int *seg_q, unsigned n_seg)
+{
+    uint8_t lut[QPFILE_LUT_SIZE];
+    unsigned mi_y, mi_x;
+    unsigned mb_rows = qf->block_rows;
+    unsigned mb_cols = qf->block_cols;
+
+    ff_qpfile_segment_lut(lut, seg_q, n_seg);
+    /* For each mi cell, pick the qpfile MB it overlaps, then snap that
+     * MB's QP-offset to the nearest segment id. mi index / 4 = mb idx. */
+    for (mi_y = 0; mi_y < mi_rows; mi_y++) {
+        unsigned mb_y = mi_y / QPFILE_AOM_MI_PER_MB;
+        mb_y = FFMIN(mb_y, mb_rows - 1u);
+        for (mi_x = 0; mi_x < mi_cols; mi_x++) {
+            unsigned mb_x = mi_x / QPFILE_AOM_MI_PER_MB;
+            int v;
+            mb_x = FFMIN(mb_x, mb_cols - 1u);
+            v = qf->block_offsets[mb_y * mb_cols + mb_x];
+            seg_map[mi_y * mi_cols + mi_x] = lut[v - QPFILE_DELTA_MIN];
+        }
+    }
+}
+
+/* Send an ROI map to libaom via AOME_SET_ROI_MAP, returning 0 or an error. */
+static int qpfile_aom_send_roi(AVCodecContext *avctx, aom_roi_map_t *roi,
+                                unsigned frame_index)
+{
+    AOMContext *ctx = avctx->priv_data;
+    int res = aom_codec_control(&ctx->encoder, AOME_SET_ROI_MAP, roi);
+
+    if (res != AOM_CODEC_OK) {
+        av_log(avctx, AV_LOG_ERROR,
+               "AOME_SET_ROI_MAP failed for frame %u (res=%d).\n",
+               frame_index, res);
+        return AVERROR_EXTERNAL;
+    }
+    return 0;
+}
+
+/* Clear an ROI map to rows x cols mode-info cells with no reference frame. */
+static void qpfile_aom_init_roi(aom_roi_map_t *roi, unsigned rows, unsigned cols)
+{
+    memset(roi, 0, sizeof(*roi));
+    roi->rows = rows;
+    roi->cols = cols;
+    for (unsigned i = 0; i < QPFILE_AOM_MAX_SEGMENTS; i++)
+        roi->ref_frame[i] = -1;
+}
+
+/* Refresh the cached ROI segment map and QP deltas when the active record changes. */
+static void qpfile_aom_update_map(AOMContext *ctx, const FFQpFrame *qf)
+{
+    ctx->roi_n_seg = 0;
+    if (qf)
+        ctx->roi_n_seg = ff_qpfile_segment_values(qf, ctx->roi_seg_q,
+                                                  QPFILE_AOM_MAX_SEGMENTS);
+    if (ctx->roi_n_seg)
+        qpfile_aom_paint_seg_map(qf, ctx->roi_seg_map,
+                                 ctx->roi_mi_rows, ctx->roi_mi_cols,
+                                 ctx->roi_seg_q, ctx->roi_n_seg);
+    ctx->roi_qf     = qf;
+    ctx->roi_cached = 1;
+}
+
+/* Build and apply the ROI map for a frame, returning 0 or a negative error. */
+static int qpfile_aom_apply_roi(AVCodecContext *avctx, unsigned frame_index)
+{
+    AOMContext *ctx = avctx->priv_data;
+    aom_roi_map_t roi;
+    const FFQpFrame *qf;
+
+    if (!ctx->qpfile_loaded || !ctx->roi_seg_map ||
+        !ctx->roi_mi_rows || !ctx->roi_mi_cols)
+        return 0;
+
+    qf = ff_qpfile_frame_for_index(&ctx->qpfile, frame_index);
+    if (!ctx->roi_cached || qf != ctx->roi_qf)
+        qpfile_aom_update_map(ctx, qf);
+
+    qpfile_aom_init_roi(&roi, ctx->roi_mi_rows, ctx->roi_mi_cols);
+    if (ctx->roi_n_seg) {
+        roi.enabled          = 1;
+        roi.roi_map          = ctx->roi_seg_map;
+        roi.delta_qp_enabled = 1;
+        for (unsigned i = 0; i < ctx->roi_n_seg; i++)
+            roi.delta_q[i] = ctx->roi_seg_q[i];
+    }
+
+    return qpfile_aom_send_roi(avctx, &roi, frame_index);
+}
+#endif
+
 static int aom_encode(AVCodecContext *avctx, AVPacket *pkt,
                       const AVFrame *frame, int *got_packet)
 {
@@ -1231,9 +1577,19 @@ static int aom_encode(AVCodecContext *avctx, AVPacket *pkt,
     int res, coded_size;
     aom_enc_frame_flags_t flags = 0;
     AVFrameSideData *sd;
+#if HAVE_STRUCT_AOM_ROI_MAP_REF_FRAME
+    unsigned roi_frame = 0;
+#endif
 
     if (frame) {
+#if HAVE_STRUCT_AOM_ROI_MAP_REF_FRAME
+        /* Count every input frame before any step that can fail, so that
+         * the frames after a dropped one keep their own qpfile records. */
+        if (ctx->qpfile_loaded)
+            roi_frame = ctx->roi_input_frame++;
+#endif
         rawimg                      = &ctx->rawimg;
+        aom_img_remove_metadata(rawimg);
         rawimg->planes[AOM_PLANE_Y] = frame->data[0];
         rawimg->planes[AOM_PLANE_U] = frame->data[1];
         rawimg->planes[AOM_PLANE_V] = frame->data[2];
@@ -1262,7 +1618,6 @@ static int aom_encode(AVCodecContext *avctx, AVPacket *pkt,
             break;
         }
 
-        aom_img_remove_metadata(rawimg);
         sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA);
         if (ctx->dovi.cfg.dv_profile && sd) {
             const AVDOVIMetadata *metadata = (const AVDOVIMetadata *)sd->data;
@@ -1284,7 +1639,23 @@ static int aom_encode(AVCodecContext *avctx, AVPacket *pkt,
 
         if (frame->pict_type == AV_PICTURE_TYPE_I)
             flags |= AOM_EFLAG_FORCE_KF;
+
+        res = add_hdr_plus(avctx, rawimg, frame);
+        if (res < 0)
+            return res;
+
+        res = add_hdr_smpte2094_app5(avctx, rawimg, frame);
+        if (res < 0)
+            return res;
     }
+
+#if HAVE_STRUCT_AOM_ROI_MAP_REF_FRAME
+    if (ctx->qpfile_loaded && frame) {
+        int qret = qpfile_aom_apply_roi(avctx, roi_frame);
+        if (qret < 0)
+            return qret;
+    }
+#endif
 
     res = aom_codec_encode(&ctx->encoder, rawimg, timestamp, duration, flags);
     if (res != AOM_CODEC_OK) {
@@ -1300,7 +1671,7 @@ static int aom_encode(AVCodecContext *avctx, AVPacket *pkt,
 
         avctx->stats_out = av_malloc(b64_size);
         if (!avctx->stats_out) {
-            av_log(avctx, AV_LOG_ERROR, "Stat buffer alloc (%"SIZE_SPECIFIER" bytes) failed\n",
+            av_log(avctx, AV_LOG_ERROR, "Stat buffer alloc (%zu bytes) failed\n",
                    b64_size);
             return AVERROR(ENOMEM);
         }
@@ -1438,9 +1809,47 @@ static av_cold int av1_init(AVCodecContext *avctx)
     return aom_init(avctx, aom_codec_av1_cx());
 }
 
+static av_cold int av1_reconf(AVCodecContext *avctx, AVDictionary **dict)
+{
+    AOMContext *ctx = avctx->priv_data;
+    int loglevel;
+    int res;
+
+    res = ff_encode_reconf_parse_dict(avctx, dict);
+    if (res < 0)
+        return res;
+
+    if (ctx->qpfile_loaded && qpfile_aom_cpu_used(ctx) < QPFILE_AOM_MIN_CPU_USED) {
+        av_log(avctx, AV_LOG_ERROR,
+               "qpfile with libaom-av1 requires cpu-used >= 7, also when set through "
+               "aom-params; libaom applies ROI maps only at speed 7 or more.\n");
+        return AVERROR(EINVAL);
+    }
+
+    res = aom_config(avctx, ctx->encoder.iface);
+    if (res < 0)
+        return res;
+
+    res = aom_codec_enc_config_set(&ctx->encoder, &ctx->enccfg);
+    loglevel = res != AOM_CODEC_OK ? AV_LOG_WARNING : AV_LOG_DEBUG;
+    av_log(avctx, loglevel, "Reconfigure options:\n");
+    dump_enc_cfg(avctx, &ctx->enccfg, loglevel);
+    if (res != AOM_CODEC_OK) {
+        log_encoder_error(avctx, "Failed to reconfigure encoder");
+        return AVERROR(EINVAL);
+    }
+
+    res = aom_codecctl(avctx);
+    if (res < 0)
+        return res;
+
+    return 0;
+}
+
 #define VE AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
+#define VER VE | AV_OPT_FLAG_RUNTIME_PARAM
 static const AVOption options[] = {
-    { "cpu-used",        "Quality/Speed ratio modifier",           OFFSET(cpu_used),        AV_OPT_TYPE_INT, {.i64 = 1}, 0, 8, VE},
+    { "cpu-used",        "Quality/Speed ratio modifier",           OFFSET(cpu_used),        AV_OPT_TYPE_INT, {.i64 = 1}, 0, 8, VER},
     { "auto-alt-ref",    "Enable use of alternate reference "
                          "frames (2-pass only)",                   OFFSET(auto_alt_ref),    AV_OPT_TYPE_INT, {.i64 = -1},      -1,      2,       VE},
     { "lag-in-frames",   "Number of frames to look ahead at for "
@@ -1454,7 +1863,7 @@ static const AVOption options[] = {
     { "cyclic",          "Cyclic Refresh Aq",   0, AV_OPT_TYPE_CONST, {.i64 = 3}, 0, 0, VE, .unit = "aq_mode"},
     { "error-resilience", "Error resilience configuration", OFFSET(error_resilient), AV_OPT_TYPE_FLAGS, {.i64 = 0}, INT_MIN, INT_MAX, VE, .unit = "er"},
     { "default",         "Improve resiliency against losses of whole frames", 0, AV_OPT_TYPE_CONST, {.i64 = AOM_ERROR_RESILIENT_DEFAULT}, 0, 0, VE, .unit = "er"},
-    { "crf",              "Select the quality for constant quality mode", offsetof(AOMContext, crf), AV_OPT_TYPE_INT, {.i64 = -1}, -1, 63, VE },
+    { "crf",              "Select the quality for constant quality mode", offsetof(AOMContext, crf), AV_OPT_TYPE_INT, {.i64 = -1}, -1, 63, VER },
     { "static-thresh",    "A change threshold on blocks below which they will be skipped by the encoder", OFFSET(static_thresh), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, INT_MAX, VE },
     { "drop-threshold",   "Frame drop threshold", offsetof(AOMContext, drop_threshold), AV_OPT_TYPE_INT, {.i64 = 0 }, INT_MIN, INT_MAX, VE },
     { "denoise-noise-level", "Amount of noise to be removed", OFFSET(denoise_noise_level), AV_OPT_TYPE_INT, {.i64 = -1}, -1, INT_MAX, VE},
@@ -1479,6 +1888,7 @@ static const AVOption options[] = {
     { "tune",            "The metric that the encoder tunes for. Automatically chosen by the encoder by default", OFFSET(tune), AV_OPT_TYPE_INT, {.i64 = -1}, -1, AOM_TUNE_SSIM, VE, .unit = "tune"},
     { "psnr",            NULL,         0, AV_OPT_TYPE_CONST, {.i64 = AOM_TUNE_PSNR}, 0, 0, VE, .unit = "tune"},
     { "ssim",            NULL,         0, AV_OPT_TYPE_CONST, {.i64 = AOM_TUNE_SSIM}, 0, 0, VE, .unit = "tune"},
+    { "qpfile", "Read per-frame QP offsets from a file as a region-of-interest map (needs libaom 3.13.0 or newer)", OFFSET(qpfile_path), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, VE },
     FF_AV1_PROFILE_OPTS
     { "still-picture", "Encode in single frame mode (typically used for still AVIF images).", OFFSET(still_picture), AV_OPT_TYPE_BOOL, {.i64 = 0}, -1, 1, VE },
     { "dolbyvision",     "Enable Dolby Vision RPU coding", OFFSET(dovi.enable), AV_OPT_TYPE_BOOL, {.i64 = FF_DOVI_AUTOMATIC }, -1, 1, VE, .unit = "dovi" },
@@ -1518,9 +1928,13 @@ static const AVOption options[] = {
 };
 
 static const FFCodecDefault defaults[] = {
-    { "b",                 "0" },
-    { "qmin",             "-1" },
-    { "qmax",             "-1" },
+    { "b",                "0",  AV_OPT_FLAG_RUNTIME_PARAM },
+    { "bufsize",          "0",  AV_OPT_FLAG_RUNTIME_PARAM },
+    { "maxrate",          "0",  AV_OPT_FLAG_RUNTIME_PARAM },
+    { "minrate",          "0",  AV_OPT_FLAG_RUNTIME_PARAM },
+    { "qmin",             "-1", AV_OPT_FLAG_RUNTIME_PARAM },
+    { "qmax",             "-1", AV_OPT_FLAG_RUNTIME_PARAM },
+    { "sar",              "0",  AV_OPT_FLAG_RUNTIME_PARAM },
     { "g",                "-1" },
     { "keyint_min",       "-1" },
     { NULL },
@@ -1533,13 +1947,14 @@ static const AVClass class_aom = {
     .version    = LIBAVUTIL_VERSION_INT,
 };
 
-FFCodec ff_libaom_av1_encoder = {
+const FFCodec ff_libaom_av1_encoder = {
     .p.name         = "libaom-av1",
     CODEC_LONG_NAME("libaom AV1"),
     .p.type         = AVMEDIA_TYPE_VIDEO,
     .p.id           = AV_CODEC_ID_AV1,
     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY |
                       AV_CODEC_CAP_ENCODER_RECON_FRAME |
+                      AV_CODEC_CAP_ENCODER_RECONF |
                       AV_CODEC_CAP_OTHER_THREADS,
     .color_ranges   = AVCOL_RANGE_MPEG | AVCOL_RANGE_JPEG,
     .p.profiles     = NULL_IF_CONFIG_SMALL(ff_av1_profiles),
@@ -1547,6 +1962,7 @@ FFCodec ff_libaom_av1_encoder = {
     .p.wrapper_name = "libaom",
     .priv_data_size = sizeof(AOMContext),
     .init           = av1_init,
+    .reconf         = av1_reconf,
     FF_CODEC_ENCODE_CB(aom_encode),
     .close          = aom_free,
     .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE |

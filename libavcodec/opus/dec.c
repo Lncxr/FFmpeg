@@ -41,15 +41,17 @@
 #include "libavutil/ffmath.h"
 #include "libavutil/float_dsp.h"
 #include "libavutil/frame.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/mem_internal.h"
 #include "libavutil/opt.h"
 
 #include "libswresample/swresample.h"
 
-#include "avcodec.h"
-#include "codec_internal.h"
-#include "decode.h"
+#include "libavcodec/avcodec.h"
+#include "libavcodec/codec_internal.h"
+#include "libavcodec/decode.h"
+
 #include "opus.h"
 #include "tab.h"
 #include "celt.h"
@@ -69,6 +71,13 @@ static const uint16_t silk_frame_duration_ms[16] = {
  * at the beginning */
 static const int silk_resample_delay[] = {
     4, 8, 11, 11, 11
+};
+
+/* filter size of the resampler for each bandwidth, chosen so that the
+ * resampler needs no more input samples of lookahead than the silence
+ * above provides, so it does not hold back output samples */
+static const int silk_resample_filter_size[] = {
+    8, 16, 16, 16, 16
 };
 
 typedef struct OpusStreamContext {
@@ -182,8 +191,8 @@ static int opus_flush_resample(OpusStreamContext *s, int nb_samples)
         s->redundancy_idx = 0;
     }
 
-    s->cur_out[0]         += nb_samples;
-    s->cur_out[1]         += nb_samples;
+    for (i = 0; i < s->output_channels; i++)
+        s->cur_out[i]     += nb_samples;
     s->remaining_out_size -= nb_samples * sizeof(float);
 
     return 0;
@@ -196,6 +205,8 @@ static int opus_init_resample(OpusStreamContext *s)
     int ret;
 
     av_opt_set_int(s->swr, "in_sample_rate", s->silk_samplerate, 0);
+    av_opt_set_int(s->swr, "filter_size",
+                   silk_resample_filter_size[s->packet.bandwidth], 0);
     ret = swr_init(s->swr);
     if (ret < 0) {
         av_log(s->avctx, AV_LOG_ERROR, "Error opening the resampler.\n");
@@ -323,7 +334,7 @@ static int opus_decode_frame(OpusStreamContext *s, const uint8_t *data, int size
             } else {
                 av_log(s->avctx, AV_LOG_WARNING,
                        "Spurious CELT delay samples present.\n");
-                av_audio_fifo_drain(s->celt_delay, delay_samples);
+                av_audio_fifo_reset(s->celt_delay);
                 if (s->avctx->err_recognition & AV_EF_EXPLODE)
                     return AVERROR_BUG;
             }
@@ -341,10 +352,10 @@ static int opus_decode_frame(OpusStreamContext *s, const uint8_t *data, int size
 
         if (s->packet.mode == OPUS_MODE_HYBRID) {
             int celt_delay = s->packet.frame_duration - celt_output_samples;
-            void *delaybuf[2] = { s->celt_output[0] + celt_output_samples,
-                                  s->celt_output[1] + celt_output_samples };
+            void *delaybuf[2];
 
             for (i = 0; i < s->output_channels; i++) {
+                delaybuf[i] = s->celt_output[i] + celt_output_samples;
                 s->fdsp->vector_fmac_scalar(out_tmp[i],
                                             s->celt_output[i], 1.0,
                                             celt_output_samples);
@@ -393,9 +404,7 @@ static int opus_decode_frame(OpusStreamContext *s, const uint8_t *data, int size
     return samples;
 }
 
-static int opus_decode_subpacket(OpusStreamContext *s,
-                                 const uint8_t *buf, int buf_size,
-                                 int nb_samples)
+static int opus_decode_subpacket(OpusStreamContext *s, const uint8_t *buf)
 {
     int output_samples = 0;
     int flush_needed   = 0;
@@ -475,6 +484,165 @@ finish:
     return output_samples;
 }
 
+/**
+ * Append the samples the resampler holds back to the output of the
+ * sub-packet that just decoded, leaving the stream's output state as it was.
+ */
+static int opus_drain_subpacket(OpusStreamContext *s, int decoded_samples)
+{
+    float *out[2] = { s->out[0], s->out[1] };
+    int out_size  = s->out_size;
+    int ret;
+
+    for (int i = 0; i < 2; i++)
+        if (s->out[i])
+            s->out[i] += decoded_samples;
+    s->out_size -= decoded_samples * sizeof(float);
+
+    ret = opus_decode_subpacket(s, NULL);
+
+    s->out[0]   = out[0];
+    s->out[1]   = out[1];
+    s->out_size = out_size;
+
+    return ret < 0 ? ret : decoded_samples + ret;
+}
+
+/**
+ * Whether a packet ends the sequence it belongs to: it is flagged so, or
+ * samples are to be discarded from the end of its output. Nothing can
+ * follow the latter, so the samples held back belong before that padding.
+ */
+static int opus_packet_ends_sequence(const AVPacket *pkt)
+{
+    const uint8_t *sd;
+    size_t sd_size;
+
+    if (pkt->flags & AV_PKT_FLAG_EOS)
+        return 1;
+
+    sd = av_packet_get_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, &sd_size);
+    return sd && sd_size >= 8 && AV_RL32(sd + 4);
+}
+
+static av_cold void opus_free_streams(OpusContext *c)
+{
+    for (int i = 0; i < c->p.nb_streams; i++) {
+        OpusStreamContext *s = &c->streams[i];
+
+        ff_silk_free(&s->silk);
+        ff_celt_free(&s->celt);
+
+        av_freep(&s->out_dummy);
+        s->out_dummy_allocated_size = 0;
+
+        av_audio_fifo_free(s->sync_buffer);
+        av_audio_fifo_free(s->celt_delay);
+        swr_free(&s->swr);
+    }
+
+    av_freep(&c->streams);
+
+    c->p.nb_streams = 0;
+
+    av_freep(&c->p.channel_maps);
+}
+
+static av_cold int opus_decode_close(AVCodecContext *avctx)
+{
+    OpusContext *c = avctx->priv_data;
+
+    opus_free_streams(c);
+    av_freep(&c->fdsp);
+
+    return 0;
+}
+
+static av_cold int opus_init_streams(AVCodecContext *avctx,
+                                     const uint8_t *header, int header_size)
+{
+    OpusContext *c = avctx->priv_data;
+    int ret;
+
+    /* find out the channel configuration */
+    ret = ff_opus_parse_extradata(avctx, &c->p, header, header_size);
+    if (ret < 0)
+        return ret;
+    if (c->p.gain_i)
+        c->gain = ff_exp10(c->p.gain_i / (20.0 * 256));
+
+    /* allocate and init each independent decoder */
+    c->streams = av_calloc(c->p.nb_streams, sizeof(*c->streams));
+    if (!c->streams) {
+        c->p.nb_streams = 0;
+        return AVERROR(ENOMEM);
+    }
+
+    for (int i = 0; i < c->p.nb_streams; i++) {
+        OpusStreamContext *s = &c->streams[i];
+        AVChannelLayout layout;
+
+        s->output_channels = (i < c->p.nb_stereo_streams) ? 2 : 1;
+
+        s->avctx = avctx;
+
+        for (int j = 0; j < s->output_channels; j++) {
+            s->silk_output[j]       = s->silk_buf[j];
+            s->celt_output[j]       = s->celt_buf[j];
+            s->redundancy_output[j] = s->redundancy_buf[j];
+        }
+
+        s->fdsp = c->fdsp;
+
+        s->swr =swr_alloc();
+        if (!s->swr)
+            return AVERROR(ENOMEM);
+
+        layout = (s->output_channels == 1) ? (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO :
+                                             (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
+        av_opt_set_int(s->swr, "in_sample_fmt",      avctx->sample_fmt,  0);
+        av_opt_set_int(s->swr, "out_sample_fmt",     avctx->sample_fmt,  0);
+        av_opt_set_chlayout(s->swr, "in_chlayout",   &layout,            0);
+        av_opt_set_chlayout(s->swr, "out_chlayout",  &layout,            0);
+        av_opt_set_int(s->swr, "out_sample_rate",    48000,              0);
+
+        ret = ff_silk_init(avctx, &s->silk, s->output_channels);
+        if (ret < 0)
+            return ret;
+
+        ret = ff_celt_init(avctx, &s->celt, s->output_channels, c->apply_phase_inv);
+        if (ret < 0)
+            return ret;
+
+        s->celt_delay = av_audio_fifo_alloc(avctx->sample_fmt,
+                                            s->output_channels, 1024);
+        if (!s->celt_delay)
+            return AVERROR(ENOMEM);
+
+        s->sync_buffer = av_audio_fifo_alloc(avctx->sample_fmt,
+                                             s->output_channels, 32);
+        if (!s->sync_buffer)
+            return AVERROR(ENOMEM);
+    }
+
+    return 0;
+}
+
+static av_cold int opus_decode_init(AVCodecContext *avctx)
+{
+    OpusContext *c = avctx->priv_data;
+
+    avctx->sample_fmt  = AV_SAMPLE_FMT_FLTP;
+    if (!avctx->sample_rate)
+        avctx->sample_rate = 48000;
+
+    c->fdsp = avpriv_float_dsp_alloc(0);
+    if (!c->fdsp)
+        return AVERROR(ENOMEM);
+
+    return opus_init_streams(avctx, avctx->extradata, avctx->extradata_size);
+}
+
 static int opus_decode_packet(AVCodecContext *avctx, AVFrame *frame,
                               int *got_frame_ptr, AVPacket *avpkt)
 {
@@ -484,15 +652,34 @@ static int opus_decode_packet(AVCodecContext *avctx, AVFrame *frame,
     int coded_samples   = 0;
     int decoded_samples = INT_MAX;
     int delayed_samples = 0;
+    const uint8_t *new_header;
+    size_t new_header_size;
     int i, ret;
+
+    /* A new header starts a new logical stream, decoded from a fresh state. */
+    new_header = av_packet_get_side_data(avpkt, AV_PKT_DATA_NEW_EXTRADATA,
+                                         &new_header_size);
+    if (new_header) {
+        if (new_header_size > INT_MAX)
+            return AVERROR_INVALIDDATA;
+        opus_free_streams(c);
+        ret = opus_init_streams(avctx, new_header, new_header_size);
+        if (ret < 0) {
+            opus_free_streams(c);
+            return ret;
+        }
+    }
+    if (!c->streams)
+        return AVERROR_INVALIDDATA;
 
     /* calculate the number of delayed samples */
     for (int i = 0; i < c->p.nb_streams; i++) {
         OpusStreamContext *s = &c->streams[i];
         s->out[0] =
         s->out[1] = NULL;
+        int fifo_samples = av_audio_fifo_size(s->sync_buffer);
         delayed_samples = FFMAX(delayed_samples,
-                                s->delayed_samples + av_audio_fifo_size(s->sync_buffer));
+                                s->delayed_samples + fifo_samples);
     }
 
     /* decode the header of the first sub-packet to find out the sample count */
@@ -507,6 +694,7 @@ static int opus_decode_packet(AVCodecContext *avctx, AVFrame *frame,
         c->streams[0].silk_samplerate = get_silk_samplerate(pkt->config);
     }
 
+    frame->sample_rate = 48000;
     frame->nb_samples = coded_samples + delayed_samples;
 
     /* no input or buffered data => nothing to do */
@@ -578,12 +766,16 @@ static int opus_decode_packet(AVCodecContext *avctx, AVFrame *frame,
             s->silk_samplerate = get_silk_samplerate(s->packet.config);
         }
 
-        ret = opus_decode_subpacket(&c->streams[i], buf, s->packet.data_size,
-                                    coded_samples);
+        ret = opus_decode_subpacket(&c->streams[i], buf);
+        if (ret >= 0 && buf && opus_packet_ends_sequence(avpkt))
+            ret = opus_drain_subpacket(s, ret);
         if (ret < 0)
             return ret;
         s->decoded_samples = ret;
         decoded_samples       = FFMIN(decoded_samples, ret);
+
+        if (!buf)
+            continue;
 
         buf      += s->packet.packet_size;
         buf_size -= s->packet.packet_size;
@@ -639,119 +831,14 @@ static av_cold void opus_decode_flush(AVCodecContext *ctx)
         memset(&s->packet, 0, sizeof(s->packet));
         s->delayed_samples = 0;
 
-        av_audio_fifo_drain(s->celt_delay, av_audio_fifo_size(s->celt_delay));
+        av_audio_fifo_reset(s->celt_delay);
         swr_close(s->swr);
 
-        av_audio_fifo_drain(s->sync_buffer, av_audio_fifo_size(s->sync_buffer));
+        av_audio_fifo_reset(s->sync_buffer);
 
         ff_silk_flush(s->silk);
         ff_celt_flush(s->celt);
     }
-}
-
-static av_cold int opus_decode_close(AVCodecContext *avctx)
-{
-    OpusContext *c = avctx->priv_data;
-
-    for (int i = 0; i < c->p.nb_streams; i++) {
-        OpusStreamContext *s = &c->streams[i];
-
-        ff_silk_free(&s->silk);
-        ff_celt_free(&s->celt);
-
-        av_freep(&s->out_dummy);
-        s->out_dummy_allocated_size = 0;
-
-        av_audio_fifo_free(s->sync_buffer);
-        av_audio_fifo_free(s->celt_delay);
-        swr_free(&s->swr);
-    }
-
-    av_freep(&c->streams);
-
-    c->p.nb_streams = 0;
-
-    av_freep(&c->p.channel_maps);
-    av_freep(&c->fdsp);
-
-    return 0;
-}
-
-static av_cold int opus_decode_init(AVCodecContext *avctx)
-{
-    OpusContext *c = avctx->priv_data;
-    int ret;
-
-    avctx->sample_fmt  = AV_SAMPLE_FMT_FLTP;
-    avctx->sample_rate = 48000;
-
-    c->fdsp = avpriv_float_dsp_alloc(0);
-    if (!c->fdsp)
-        return AVERROR(ENOMEM);
-
-    /* find out the channel configuration */
-    ret = ff_opus_parse_extradata(avctx, &c->p);
-    if (ret < 0)
-        return ret;
-    if (c->p.gain_i)
-        c->gain = ff_exp10(c->p.gain_i / (20.0 * 256));
-
-    /* allocate and init each independent decoder */
-    c->streams = av_calloc(c->p.nb_streams, sizeof(*c->streams));
-    if (!c->streams) {
-        c->p.nb_streams = 0;
-        return AVERROR(ENOMEM);
-    }
-
-    for (int i = 0; i < c->p.nb_streams; i++) {
-        OpusStreamContext *s = &c->streams[i];
-        AVChannelLayout layout;
-
-        s->output_channels = (i < c->p.nb_stereo_streams) ? 2 : 1;
-
-        s->avctx = avctx;
-
-        for (int j = 0; j < s->output_channels; j++) {
-            s->silk_output[j]       = s->silk_buf[j];
-            s->celt_output[j]       = s->celt_buf[j];
-            s->redundancy_output[j] = s->redundancy_buf[j];
-        }
-
-        s->fdsp = c->fdsp;
-
-        s->swr =swr_alloc();
-        if (!s->swr)
-            return AVERROR(ENOMEM);
-
-        layout = (s->output_channels == 1) ? (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO :
-                                             (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
-        av_opt_set_int(s->swr, "in_sample_fmt",      avctx->sample_fmt,  0);
-        av_opt_set_int(s->swr, "out_sample_fmt",     avctx->sample_fmt,  0);
-        av_opt_set_chlayout(s->swr, "in_chlayout",   &layout,            0);
-        av_opt_set_chlayout(s->swr, "out_chlayout",  &layout,            0);
-        av_opt_set_int(s->swr, "out_sample_rate",    avctx->sample_rate, 0);
-        av_opt_set_int(s->swr, "filter_size",        16,                 0);
-
-        ret = ff_silk_init(avctx, &s->silk, s->output_channels);
-        if (ret < 0)
-            return ret;
-
-        ret = ff_celt_init(avctx, &s->celt, s->output_channels, c->apply_phase_inv);
-        if (ret < 0)
-            return ret;
-
-        s->celt_delay = av_audio_fifo_alloc(avctx->sample_fmt,
-                                            s->output_channels, 1024);
-        if (!s->celt_delay)
-            return AVERROR(ENOMEM);
-
-        s->sync_buffer = av_audio_fifo_alloc(avctx->sample_fmt,
-                                             s->output_channels, 32);
-        if (!s->sync_buffer)
-            return AVERROR(ENOMEM);
-    }
-
-    return 0;
 }
 
 #define OFFSET(x) offsetof(OpusContext, x)

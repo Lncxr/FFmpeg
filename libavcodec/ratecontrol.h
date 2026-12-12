@@ -100,7 +100,9 @@ int ff_rate_control_init(MPVMainEncContext *m);
 float ff_rate_estimate_qscale(MPVMainEncContext *m, int dry_run);
 void ff_write_pass1_stats(MPVMainEncContext *m);
 int ff_vbv_update(MPVMainEncContext *m, int frame_size);
-void ff_get_2pass_fcode(MPVMainEncContext *m);
+int ff_get_2pass_fcode(MPVMainEncContext *m);
+void ff_rate_control_get_qminmax(int *qmin_ret, int *qmax_ret,
+                                const MPVMainEncContext *m, int pict_type);
 void ff_rate_control_uninit(RateControlContext *rcc);
 
 #endif /* AVCODEC_RATECONTROL_H */

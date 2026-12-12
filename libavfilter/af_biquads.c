@@ -64,6 +64,7 @@
 
 #include "config_components.h"
 
+#include "libavutil/attributes.h"
 #include "libavutil/avassert.h"
 #include "libavutil/channel_layout.h"
 #include "libavutil/ffmath.h"
@@ -190,7 +191,7 @@ static int query_formats(const AVFilterContext *ctx,
         sample_fmts_list = auto_sample_fmts;
         break;
     }
-    ret = ff_set_common_formats_from_list2(ctx, cfg_in, cfg_out, sample_fmts_list);
+    ret = ff_set_sample_formats_from_list2(ctx, cfg_in, cfg_out, sample_fmts_list);
     if (ret < 0)
         return ret;
 
@@ -349,28 +350,29 @@ static void biquad_tdi_## name (BiquadsContext *s,                            \
     ftype s4 = fcache[3];                                                     \
     ftype wet = s->mix;                                                       \
     ftype dry = 1. - wet;                                                     \
-    ftype in, out;                                                            \
+    ftype in, w, out;                                                         \
                                                                               \
     for (int i = 0; i < len; i++) {                                           \
         ftype t1, t2, t3, t4;                                                 \
-        in = ibuf[i] + s1;                                                    \
-        t1 = in * a1 + s2;                                                    \
-        t2 = in * a2;                                                         \
-        t3 = in * b1 + s4;                                                    \
-        t4 = in * b2;                                                         \
-        out = b0 * in + s3;                                                   \
+        in = *ibuf++;                                                         \
+        w = in + s1;                                                          \
+        t1 = w * a1 + s2;                                                     \
+        t2 = w * a2;                                                          \
+        t3 = w * b1 + s4;                                                     \
+        t4 = w * b2;                                                          \
+        out = b0 * w + s3;                                                    \
         out = out * wet + in * dry;                                           \
         s1 = t1; s2 = t2; s3 = t3; s4 = t4;                                   \
         if (disabled) {                                                       \
-            obuf[i] = in;                                                     \
+            *obuf++ = in;                                                     \
         } else if (need_clipping && out < min) {                              \
             (*clippings)++;                                                   \
-            obuf[i] = min;                                                    \
+            *obuf++ = min;                                                    \
         } else if (need_clipping && out > max) {                              \
             (*clippings)++;                                                   \
-            obuf[i] = max;                                                    \
+            *obuf++ = max;                                                    \
         } else {                                                              \
-            obuf[i] = out;                                                    \
+            *obuf++ = out;                                                    \
         }                                                                     \
     }                                                                         \
                                                                               \
@@ -857,6 +859,7 @@ static int config_filter(AVFilterLink *outlink, int reset)
         break;
     case bass:
         beta = sqrt((A * A + 1) - (A - 1) * (A - 1));
+        av_fallthrough;
     case tiltshelf:
     case lowshelf:
         if (s->poles == 1) {
@@ -884,6 +887,7 @@ static int config_filter(AVFilterLink *outlink, int reset)
         break;
     case treble:
         beta = sqrt((A * A + 1) - (A - 1) * (A - 1));
+        av_fallthrough;
     case highshelf:
         if (s->poles == 1) {
             double A = ff_exp10(gain / 20);
@@ -1242,8 +1246,8 @@ static int filter_channel(AVFilterContext *ctx, void *arg, int jobnr, int nb_job
     AVFrame *buf = td->in;
     AVFrame *out_buf = td->out;
     BiquadsContext *s = ctx->priv;
-    const int start = (buf->ch_layout.nb_channels * jobnr) / nb_jobs;
-    const int end = (buf->ch_layout.nb_channels * (jobnr+1)) / nb_jobs;
+    const int start = ff_slice_pos(buf->ch_layout.nb_channels, jobnr, nb_jobs);
+    const int end = ff_slice_pos(buf->ch_layout.nb_channels, jobnr + 1, nb_jobs);
     int ch;
 
     for (ch = start; ch < end; ch++) {

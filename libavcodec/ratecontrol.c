@@ -26,7 +26,6 @@
  */
 
 #include "libavutil/attributes.h"
-#include "libavutil/emms.h"
 #include "libavutil/internal.h"
 #include "libavutil/mem.h"
 
@@ -136,33 +135,29 @@ static double get_diff_limited_q(MPVMainEncContext *m, const RateControlEntry *r
 /**
  * Get the qmin & qmax for pict_type.
  */
-static void get_qminmax(int *qmin_ret, int *qmax_ret, MPVMainEncContext *const m, int pict_type)
+void ff_rate_control_get_qminmax(int *qmin_ret, int *qmax_ret,
+                                const MPVMainEncContext *m, int pict_type)
 {
-    MPVEncContext *const s = &m->s;
-    int qmin = m->lmin;
-    int qmax = m->lmax;
+    const MPVEncContext *s = &m->s;
+    double qmin = m->lmin;
+    double qmax = m->lmax;
 
     av_assert0(qmin <= qmax);
 
     switch (pict_type) {
     case AV_PICTURE_TYPE_B:
-        qmin = (int)(qmin * FFABS(s->c.avctx->b_quant_factor) + s->c.avctx->b_quant_offset + 0.5);
-        qmax = (int)(qmax * FFABS(s->c.avctx->b_quant_factor) + s->c.avctx->b_quant_offset + 0.5);
+        qmin = m->lmin * FFABS(s->c.avctx->b_quant_factor) + s->c.avctx->b_quant_offset + 0.5;
+        qmax = m->lmax * FFABS(s->c.avctx->b_quant_factor) + s->c.avctx->b_quant_offset + 0.5;
         break;
     case AV_PICTURE_TYPE_I:
-        qmin = (int)(qmin * FFABS(s->c.avctx->i_quant_factor) + s->c.avctx->i_quant_offset + 0.5);
-        qmax = (int)(qmax * FFABS(s->c.avctx->i_quant_factor) + s->c.avctx->i_quant_offset + 0.5);
+        qmin = m->lmin * FFABS(s->c.avctx->i_quant_factor) + s->c.avctx->i_quant_offset + 0.5;
+        qmax = m->lmax * FFABS(s->c.avctx->i_quant_factor) + s->c.avctx->i_quant_offset + 0.5;
         break;
     }
 
-    qmin = av_clip(qmin, 1, FF_LAMBDA_MAX);
-    qmax = av_clip(qmax, 1, FF_LAMBDA_MAX);
-
-    if (qmax < qmin)
-        qmax = qmin;
-
+    qmin = av_clipd(qmin, 1, FF_LAMBDA_MAX);
     *qmin_ret = qmin;
-    *qmax_ret = qmax;
+    *qmax_ret = av_clipd(qmax, qmin, FF_LAMBDA_MAX);
 }
 
 static double modify_qscale(MPVMainEncContext *const m, const RateControlEntry *rce,
@@ -177,7 +172,7 @@ static double modify_qscale(MPVMainEncContext *const m, const RateControlEntry *
     const int pict_type      = rce->new_pict_type;
     int qmin, qmax;
 
-    get_qminmax(&qmin, &qmax, m, pict_type);
+    ff_rate_control_get_qminmax(&qmin, &qmax, m, pict_type);
 
     /* modulation */
     if (rcc->qmod_freq &&
@@ -533,7 +528,6 @@ av_cold int ff_rate_control_init(MPVMainEncContext *const m)
         "qp2bits",
         NULL
     };
-    emms_c();
 
     if (!avctx->rc_max_available_vbv_use && avctx->rc_buffer_size) {
         if (avctx->rc_max_rate) {
@@ -573,9 +567,9 @@ av_cold int ff_rate_control_init(MPVMainEncContext *const m)
         char *p;
 
         /* find number of pics */
-        p = avctx->stats_in;
-        for (i = -1; p; i++)
-            p = strchr(p + 1, ';');
+        for (i = 0, p = avctx->stats_in;
+             i < INT_MAX / sizeof(RateControlEntry) && p && (p = strchr(p, ';')); i++)
+            p++;
         i += m->max_b_frames;
         if (i <= 0 || i >= INT_MAX / sizeof(RateControlEntry))
             return -1;
@@ -609,9 +603,11 @@ av_cold int ff_rate_control_init(MPVMainEncContext *const m)
                 next++;
             }
             e = sscanf(p, " in:%d ", &picture_number);
-
-            av_assert0(picture_number >= 0);
-            av_assert0(picture_number < rcc->num_entries);
+            if (e != 1 || picture_number < 0 || picture_number >= rcc->num_entries) {
+                av_log(avctx, AV_LOG_ERROR,
+                       "statistics are damaged at line %d, parser out=%d\n", i, e);
+                return -1;
+            }
             rce = &rcc->entry[picture_number];
 
             e += sscanf(p, " in:%*d out:%*d type:%d q:%f itex:%d ptex:%d "
@@ -628,6 +624,16 @@ av_cold int ff_rate_control_init(MPVMainEncContext *const m)
                 av_log(avctx, AV_LOG_ERROR,
                        "statistics are damaged at line %d, parser out=%d\n",
                        i, e);
+                return -1;
+            }
+            if (rce->pict_type < AV_PICTURE_TYPE_I || rce->pict_type > AV_PICTURE_TYPE_B) {
+                av_log(avctx, AV_LOG_ERROR, "invalid picture type %d at line %d\n",
+                       rce->pict_type, i);
+                return -1;
+            }
+            if ((unsigned)rce->f_code > MAX_FCODE || (unsigned)rce->b_code > MAX_FCODE) {
+                av_log(avctx, AV_LOG_ERROR, "invalid fcode %d / bcode %d at line %d\n",
+                       rce->f_code, rce->b_code, i);
                 return -1;
             }
 
@@ -710,8 +716,6 @@ av_cold int ff_rate_control_init(MPVMainEncContext *const m)
 
 av_cold void ff_rate_control_uninit(RateControlContext *rcc)
 {
-    emms_c();
-
     // rc_eq is always managed via an AVOption and therefore not freed here.
     av_expr_free(rcc->rc_eq_eval);
     rcc->rc_eq_eval = NULL;
@@ -794,10 +798,19 @@ static void adaptive_quantization(RateControlContext *const rcc,
     float cplx_sum                   = 0.0;
     float *cplx_tab                  = rcc->cplx_tab;
     float *bits_tab                  = rcc->bits_tab;
-    const int qmin                   = s->c.avctx->mb_lmin;
-    const int qmax                   = s->c.avctx->mb_lmax;
+    int qmin                         = s->c.avctx->mb_lmin;
+    int qmax                         = s->c.avctx->mb_lmax;
     const int mb_width               = s->c.mb_width;
     const int mb_height              = s->c.mb_height;
+
+    if (!qmin || !qmax) {
+        int picture_qmin, picture_qmax;
+        ff_rate_control_get_qminmax(&picture_qmin, &picture_qmax, m, s->c.pict_type);
+        if (!qmin)
+            qmin = qmax ? FFMIN(picture_qmin, qmax) : picture_qmin;
+        if (!qmax)
+            qmax = FFMAX(picture_qmax, qmin);
+    }
 
     for (int i = 0; i < s->c.mb_num; i++) {
         const int mb_xy = s->c.mb_index2xy[i];
@@ -897,14 +910,21 @@ static void adaptive_quantization(RateControlContext *const rcc,
     }
 }
 
-void ff_get_2pass_fcode(MPVMainEncContext *const m)
+int ff_get_2pass_fcode(MPVMainEncContext *const m)
 {
     MPVEncContext *const s = &m->s;
     const RateControlContext *rcc = &m->rc_context;
-    const RateControlEntry   *rce = &rcc->entry[s->c.picture_number];
+    const RateControlEntry   *rce;
+
+    if (s->picture_number >= rcc->num_entries) {
+        av_log(s->c.avctx, AV_LOG_ERROR, "Input is longer than 2-pass log file\n");
+        return AVERROR(EINVAL);
+    }
+    rce = &rcc->entry[s->picture_number];
 
     s->f_code = rce->f_code;
     s->b_code = rce->b_code;
+    return 0;
 }
 
 // FIXME rd or at least approx for dquant
@@ -920,16 +940,15 @@ float ff_rate_estimate_qscale(MPVMainEncContext *const m, int dry_run)
     double diff;
     double short_term_q;
     double fps;
-    int picture_number = s->c.picture_number;
+    int picture_number = s->picture_number;
     int64_t wanted_bits;
     RateControlEntry local_rce, *rce;
     double bits;
     double rate_factor;
     int64_t var;
     const int pict_type = s->c.pict_type;
-    emms_c();
 
-    get_qminmax(&qmin, &qmax, m, pict_type);
+    ff_rate_control_get_qminmax(&qmin, &qmax, m, pict_type);
 
     fps = get_fps(s->c.avctx);
     /* update predictors */
@@ -969,14 +988,14 @@ float ff_rate_estimate_qscale(MPVMainEncContext *const m, int dry_run)
             wanted_bits_double = m->bit_rate * (double)picture_number / fps;
         else
             wanted_bits_double = m->bit_rate * (double)dts_pic->f->pts / fps;
-        if (wanted_bits_double > INT64_MAX) {
+        if (wanted_bits_double >= 0x1p63) {
             av_log(s->c.avctx, AV_LOG_WARNING, "Bits exceed 64bit range\n");
             wanted_bits = INT64_MAX;
         } else
-            wanted_bits = (int64_t)wanted_bits_double;
+            wanted_bits = FFMAX(wanted_bits_double, INT64_MIN);
     }
 
-    diff = m->total_bits - wanted_bits;
+    diff = (double)m->total_bits - wanted_bits;
     br_compensation = (a->bit_rate_tolerance - diff) / a->bit_rate_tolerance;
     if (br_compensation <= 0.0)
         br_compensation = 0.001;

@@ -21,6 +21,7 @@
 #include "buffer.h"
 #include "dict.h"
 #include "frame.h"
+#include "frame_internal.h"
 #include "imgutils.h"
 #include "mem.h"
 #include "refstruct.h"
@@ -45,6 +46,7 @@ static void get_frame_defaults(AVFrame *frame)
     frame->colorspace          = AVCOL_SPC_UNSPECIFIED;
     frame->color_range         = AVCOL_RANGE_UNSPECIFIED;
     frame->chroma_location     = AVCHROMA_LOC_UNSPECIFIED;
+    frame->alpha_mode          = AVALPHA_MODE_UNSPECIFIED;
     frame->flags               = 0;
 }
 
@@ -71,7 +73,9 @@ void av_frame_free(AVFrame **frame)
 
 #define ALIGN (HAVE_SIMD_ALIGN_64 ? 64 : 32)
 
-static int get_video_buffer(AVFrame *frame, int align)
+int ff_frame_get_video_buffer(AVFrame *frame, int align,
+                              AVBufferRef *(*alloc)(void *opaque, size_t size),
+                              void *opaque)
 {
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
     int ret, padded_height;
@@ -118,20 +122,21 @@ static int get_video_buffer(AVFrame *frame, int align)
         total_size += sizes[i];
     }
 
-    frame->buf[0] = av_buffer_alloc(total_size);
+    frame->buf[0] = alloc ? alloc(opaque, total_size) : av_buffer_alloc(total_size);
     if (!frame->buf[0]) {
         ret = AVERROR(ENOMEM);
         goto fail;
     }
 
     if ((ret = av_image_fill_pointers(frame->data, frame->format, padded_height,
-                                      frame->buf[0]->data, frame->linesize)) < 0)
+                                      FF_PTR_ALIGN(frame->buf[0]->data, align),
+                                      frame->linesize)) < 0)
         goto fail;
 
     for (int i = 1; i < 4; i++) {
         if (frame->data[i])
             frame->data[i] += i * plane_padding;
-        frame->data[i] = (uint8_t *)FFALIGN((uintptr_t)frame->data[i], align);
+        frame->data[i] = FF_PTR_ALIGN(frame->data[i], align);
     }
 
     frame->extended_data = frame->data;
@@ -187,7 +192,7 @@ static int get_audio_buffer(AVFrame *frame, int align)
             return AVERROR(ENOMEM);
         }
         frame->extended_data[i] = frame->data[i] =
-            (uint8_t *)FFALIGN((uintptr_t)frame->buf[i]->data, align);
+            FF_PTR_ALIGN(frame->buf[i]->data, align);
     }
     for (int i = 0; i < planes - AV_NUM_DATA_POINTERS; i++) {
         frame->extended_buf[i] = av_buffer_alloc(size);
@@ -196,7 +201,7 @@ static int get_audio_buffer(AVFrame *frame, int align)
             return AVERROR(ENOMEM);
         }
         frame->extended_data[i + AV_NUM_DATA_POINTERS] =
-            (uint8_t *)FFALIGN((uintptr_t)frame->extended_buf[i]->data, align);
+            FF_PTR_ALIGN(frame->extended_buf[i]->data, align);
     }
     return 0;
 
@@ -208,7 +213,7 @@ int av_frame_get_buffer(AVFrame *frame, int align)
         return AVERROR(EINVAL);
 
     if (frame->width > 0 && frame->height > 0)
-        return get_video_buffer(frame, align);
+        return ff_frame_get_video_buffer(frame, align, NULL, NULL);
     else if (frame->nb_samples > 0 &&
              (av_channel_layout_check(&frame->ch_layout)))
         return get_audio_buffer(frame, align);
@@ -240,6 +245,7 @@ static int frame_copy_props(AVFrame *dst, const AVFrame *src, int force_copy)
     dst->colorspace             = src->colorspace;
     dst->color_range            = src->color_range;
     dst->chroma_location        = src->chroma_location;
+    dst->alpha_mode             = src->alpha_mode;
 
     av_dict_copy(&dst->metadata, src->metadata, 0);
 
@@ -443,6 +449,7 @@ int av_frame_replace(AVFrame *dst, const AVFrame *src)
         for (int i = 0; i < dst->nb_extended_buf; i++)
             av_buffer_unref(&dst->extended_buf[i]);
         av_freep(&dst->extended_buf);
+        dst->nb_extended_buf = 0;
     }
 
     ret = av_buffer_replace(&dst->hw_frames_ctx, src->hw_frames_ctx);
@@ -725,7 +732,7 @@ void av_frame_remove_side_data(AVFrame *frame, enum AVFrameSideDataType type)
     av_frame_side_data_remove(&frame->side_data, &frame->nb_side_data, type);
 }
 
-static int calc_cropping_offsets(size_t offsets[4], const AVFrame *frame,
+static int calc_cropping_offsets(ptrdiff_t offsets[4], const AVFrame *frame,
                                  const AVPixFmtDescriptor *desc)
 {
     for (int i = 0; frame->data[i]; i++) {
@@ -748,8 +755,8 @@ static int calc_cropping_offsets(size_t offsets[4], const AVFrame *frame,
         if (!comp)
             return AVERROR_BUG;
 
-        offsets[i] = (frame->crop_top  >> shift_y) * frame->linesize[i] +
-                     (frame->crop_left >> shift_x) * comp->step;
+        offsets[i] = (ptrdiff_t)(frame->crop_top  >> shift_y) * frame->linesize[i] +
+                     (ptrdiff_t)(frame->crop_left >> shift_x) * comp->step;
     }
 
     return 0;
@@ -758,16 +765,16 @@ static int calc_cropping_offsets(size_t offsets[4], const AVFrame *frame,
 int av_frame_apply_cropping(AVFrame *frame, int flags)
 {
     const AVPixFmtDescriptor *desc;
-    size_t offsets[4];
+    ptrdiff_t offsets[4];
     int ret;
 
     if (!(frame->width > 0 && frame->height > 0))
         return AVERROR(EINVAL);
 
-    if (frame->crop_left >= INT_MAX - frame->crop_right        ||
-        frame->crop_top  >= INT_MAX - frame->crop_bottom       ||
-        (frame->crop_left + frame->crop_right) >= frame->width ||
-        (frame->crop_top + frame->crop_bottom) >= frame->height)
+    if (frame->crop_right  >= frame->width                        ||
+        frame->crop_left   >= frame->width  - frame->crop_right   ||
+        frame->crop_bottom >= frame->height                       ||
+        frame->crop_top    >= frame->height - frame->crop_bottom)
         return AVERROR(ERANGE);
 
     desc = av_pix_fmt_desc_get(frame->format);
@@ -797,15 +804,12 @@ int av_frame_apply_cropping(AVFrame *frame, int flags)
         int min_log2_align = INT_MAX;
 
         for (int i = 0; frame->data[i]; i++) {
-            int log2_align = offsets[i] ? ff_ctz(offsets[i]) : INT_MAX;
+            int log2_align = offsets[i] ? ff_ctzll(offsets[i]) : INT_MAX;
             min_log2_align = FFMIN(log2_align, min_log2_align);
         }
 
-        /* we assume, and it should always be true, that the data alignment is
-         * related to the cropping alignment by a constant power-of-2 factor */
-        if (log2_crop_align < min_log2_align)
-            return AVERROR_BUG;
-
+        /* The data alignment is the cropping alignment scaled by a power of 2,
+         * up for multi-byte pixels and down for subsampled planes */
         if (min_log2_align < 5 && log2_crop_align != INT_MAX) {
             frame->crop_left &= ~((1 << (5 + log2_crop_align - min_log2_align)) - 1);
             ret = calc_cropping_offsets(offsets, frame, desc);

@@ -31,7 +31,6 @@
  * ported by Clément Bœsch for FFmpeg.
  */
 
-#include "libavutil/emms.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
 #include "libavutil/mem_internal.h"
@@ -201,7 +200,7 @@ static void store_slice16_c(uint16_t *dst, const int16_t *src,
                             const uint8_t dither[8][8], int depth)
 {
     int y, x;
-    unsigned int mask = -1<<depth;
+    unsigned int mask = ~0U << depth;
 
 #define STORE16(pos) do {                                                   \
     temp = (src[x + y*src_linesize + pos] * (1 << log2_scale) + (d[pos]>>1)) >> 5; \
@@ -283,8 +282,9 @@ static void filter(SPPContext *p, uint8_t *dst, uint8_t *src,
             if (p->qp) {
                 qp = p->qp;
             } else{
-                const int qps = 3 + is_luma;
-                qp = qp_table[(FFMIN(x, width - 1) >> qps) + (FFMIN(y, height - 1) >> qps) * qp_stride];
+                const int qpsh = 4 - p->hsub * !is_luma;
+                const int qpsv = 4 - p->vsub * !is_luma;
+                qp = qp_table[(FFMIN(x, width - 1) >> qpsh) + (FFMIN(y, height - 1) >> qpsv) * qp_stride];
                 qp = FFMAX(1, ff_norm_qscale(qp, p->qscale_type));
             }
             for (i = 0; i < count; i++) {
@@ -425,7 +425,6 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
                 filter(s, out->data[1], in->data[1], out->linesize[1], in->linesize[1], cw,        ch,        qp_table, qp_stride, 0, depth);
                 filter(s, out->data[2], in->data[2], out->linesize[2], in->linesize[2], cw,        ch,        qp_table, qp_stride, 0, depth);
             }
-            emms_c();
         }
     }
 

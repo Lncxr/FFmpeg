@@ -116,8 +116,8 @@ static int do_chromakey_slice(AVFilterContext *avctx, void *arg, int jobnr, int 
 {
     AVFrame *frame = arg;
 
-    const int slice_start = (frame->height * jobnr) / nb_jobs;
-    const int slice_end = (frame->height * (jobnr + 1)) / nb_jobs;
+    const int slice_start = ff_slice_pos(frame->height, jobnr, nb_jobs);
+    const int slice_end = ff_slice_pos(frame->height, jobnr + 1, nb_jobs);
 
     ChromakeyContext *ctx = avctx->priv;
 
@@ -128,10 +128,28 @@ static int do_chromakey_slice(AVFilterContext *avctx, void *arg, int jobnr, int 
     memset(v, ctx->chromakey_uv[1], sizeof(v));
 
     for (y = slice_start; y < slice_end; ++y) {
+        const int interior = y > 0 && y < frame->height - 1;
+        const uint8_t *urow[3], *vrow[3];
+
+        for (yo = 0; yo < 3 && interior; ++yo) {
+            urow[yo] = frame->data[1] + frame->linesize[1] * ((y + yo - 1) >> ctx->vsub_log2);
+            vrow[yo] = frame->data[2] + frame->linesize[2] * ((y + yo - 1) >> ctx->vsub_log2);
+        }
+
         for (x = 0; x < frame->width; ++x) {
-            for (yo = 0; yo < 3; ++yo) {
-                for (xo = 0; xo < 3; ++xo) {
-                    get_pixel_uv(frame, ctx->hsub_log2, ctx->vsub_log2, x + xo - 1, y + yo - 1, &u[yo * 3 + xo], &v[yo * 3 + xo]);
+            if (interior && x > 0 && x < frame->width - 1) {
+                /* all nine neighbours lie inside the frame */
+                for (yo = 0; yo < 3; ++yo) {
+                    for (xo = 0; xo < 3; ++xo) {
+                        u[yo * 3 + xo] = urow[yo][(x + xo - 1) >> ctx->hsub_log2];
+                        v[yo * 3 + xo] = vrow[yo][(x + xo - 1) >> ctx->hsub_log2];
+                    }
+                }
+            } else {
+                for (yo = 0; yo < 3; ++yo) {
+                    for (xo = 0; xo < 3; ++xo) {
+                        get_pixel_uv(frame, ctx->hsub_log2, ctx->vsub_log2, x + xo - 1, y + yo - 1, &u[yo * 3 + xo], &v[yo * 3 + xo]);
+                    }
                 }
             }
 
@@ -146,8 +164,8 @@ static int do_chromakey16_slice(AVFilterContext *avctx, void *arg, int jobnr, in
 {
     AVFrame *frame = arg;
 
-    const int slice_start = (frame->height * jobnr) / nb_jobs;
-    const int slice_end = (frame->height * (jobnr + 1)) / nb_jobs;
+    const int slice_start = ff_slice_pos(frame->height, jobnr, nb_jobs);
+    const int slice_end = ff_slice_pos(frame->height, jobnr + 1, nb_jobs);
 
     ChromakeyContext *ctx = avctx->priv;
 
@@ -180,8 +198,8 @@ static int do_chromahold_slice(AVFilterContext *avctx, void *arg, int jobnr, int
 {
     ChromakeyContext *ctx = avctx->priv;
     AVFrame *frame = arg;
-    const int slice_start = ((frame->height >> ctx->vsub_log2) * jobnr) / nb_jobs;
-    const int slice_end = ((frame->height >> ctx->vsub_log2) * (jobnr + 1)) / nb_jobs;
+    const int slice_start = ff_slice_pos(frame->height >> ctx->vsub_log2, jobnr, nb_jobs);
+    const int slice_end = ff_slice_pos(frame->height >> ctx->vsub_log2, jobnr + 1, nb_jobs);
 
     int x, y, alpha;
 
@@ -217,8 +235,8 @@ static int do_chromahold16_slice(AVFilterContext *avctx, void *arg, int jobnr, i
 {
     ChromakeyContext *ctx = avctx->priv;
     AVFrame *frame = arg;
-    const int slice_start = ((frame->height >> ctx->vsub_log2) * jobnr) / nb_jobs;
-    const int slice_end = ((frame->height >> ctx->vsub_log2) * (jobnr + 1)) / nb_jobs;
+    const int slice_start = ff_slice_pos(frame->height >> ctx->vsub_log2, jobnr, nb_jobs);
+    const int slice_end = ff_slice_pos(frame->height >> ctx->vsub_log2, jobnr + 1, nb_jobs);
     const int mid = ctx->mid;
     double max = ctx->max;
 
@@ -262,6 +280,8 @@ static int filter_frame(AVFilterLink *link, AVFrame *frame)
                                 FFMIN(frame->height, ff_filter_get_nb_threads(avctx))))
         return res;
 
+    if (!strcmp(avctx->filter->name, "chromakey"))
+        frame->alpha_mode = avctx->outputs[0]->alpha_mode;
     return ff_filter_frame(avctx->outputs[0], frame);
 }
 
@@ -291,6 +311,7 @@ static av_cold int config_output(AVFilterLink *outlink)
     }
 
     if (!strcmp(avctx->filter->name, "chromakey")) {
+        outlink->alpha_mode = AVALPHA_MODE_STRAIGHT;
         ctx->do_slice = ctx->depth <= 8 ? do_chromakey_slice : do_chromakey16_slice;
     } else {
         ctx->do_slice = ctx->depth <= 8 ? do_chromahold_slice: do_chromahold16_slice;

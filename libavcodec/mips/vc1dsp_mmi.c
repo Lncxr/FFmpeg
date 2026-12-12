@@ -1374,30 +1374,6 @@ void ff_vc1_inv_trans_4x4_mmi(uint8_t *dest, ptrdiff_t linesize, int16_t *block)
     );
 }
 
-/* Apply overlap transform to horizontal edge */
-void ff_vc1_h_overlap_mmi(uint8_t *src, ptrdiff_t stride)
-{
-    int i;
-    int a, b, c, d;
-    int d1, d2;
-    int rnd = 1;
-    for (i = 0; i < 8; i++) {
-        a  = src[-2];
-        b  = src[-1];
-        c  = src[0];
-        d  = src[1];
-        d1 = (a - d + 3 + rnd) >> 3;
-        d2 = (a - d + b - c + 4 - rnd) >> 3;
-
-        src[-2] = a - d1;
-        src[-1] = av_clip_uint8(b - d2);
-        src[0]  = av_clip_uint8(c + d2);
-        src[1]  = d + d1;
-        src    += stride;
-        rnd     = !rnd;
-    }
-}
-
 void ff_vc1_h_s_overlap_mmi(int16_t *left, int16_t *right, ptrdiff_t left_stride, ptrdiff_t right_stride, int flags)
 {
     int i;
@@ -1424,30 +1400,6 @@ void ff_vc1_h_s_overlap_mmi(int16_t *left, int16_t *right, ptrdiff_t left_stride
             rnd2   = 7 - rnd2;
             rnd1   = 7 - rnd1;
         }
-    }
-}
-
-/* Apply overlap transform to vertical edge */
-void ff_vc1_v_overlap_mmi(uint8_t *src, ptrdiff_t stride)
-{
-    int i;
-    int a, b, c, d;
-    int d1, d2;
-    int rnd = 1;
-    for (i = 0; i < 8; i++) {
-        a  = src[-2 * stride];
-        b  = src[-stride];
-        c  = src[0];
-        d  = src[stride];
-        d1 = (a - d + 3 + rnd) >> 3;
-        d2 = (a - d + b - c + 4 - rnd) >> 3;
-
-        src[-2 * stride] = a - d1;
-        src[-stride]     = av_clip_uint8(b - d2);
-        src[0]           = av_clip_uint8(c + d2);
-        src[stride]      = d + d1;
-        src++;
-        rnd = !rnd;
     }
 }
 
@@ -1485,7 +1437,7 @@ void ff_vc1_v_s_overlap_mmi(int16_t *top, int16_t *bottom)
  * @return whether other 3 pairs should be filtered or not
  * @see 8.6
  */
-static av_always_inline int vc1_filter_line(uint8_t *src, int stride, int pq)
+static av_always_inline int vc1_filter_line(uint8_t *src, ptrdiff_t stride, int pq)
 {
     int a0 = (2 * (src[-2 * stride] - src[1 * stride]) -
               5 * (src[-1 * stride] - src[0 * stride]) + 4) >> 3;
@@ -1534,7 +1486,7 @@ static av_always_inline int vc1_filter_line(uint8_t *src, int stride, int pq)
  * @param pq block quantizer
  * @see 8.6
  */
-static inline void vc1_loop_filter(uint8_t *src, int step, int stride,
+static inline void vc1_loop_filter(uint8_t *src, ptrdiff_t step, ptrdiff_t stride,
                                    int len, int pq)
 {
     int i;
@@ -2079,8 +2031,9 @@ typedef void (*vc1_mspel_mc_filter_8bits)
  * @param  rnd     Rounding bias.
  */
 #define VC1_MSPEL_MC(OP)                                                    \
-static void OP ## vc1_mspel_mc(uint8_t *dst, const uint8_t *src, int stride,\
-                               int hmode, int vmode, int rnd)               \
+static void OP ## vc1_mspel_mc(uint8_t *dst, const uint8_t *src,            \
+                               ptrdiff_t stride, int hmode, int vmode,      \
+                               int rnd)                                     \
 {                                                                           \
     static const vc1_mspel_mc_filter_ver_16bits vc1_put_shift_ver_16bits[] =\
          { NULL, vc1_put_ver_16b_shift1_mmi,                                \
@@ -2118,7 +2071,8 @@ static void OP ## vc1_mspel_mc(uint8_t *dst, const uint8_t *src, int stride,\
     vc1_put_shift_8bits[hmode](dst, src, stride, rnd, 1);                   \
 }                                                                           \
 static void OP ## vc1_mspel_mc_16(uint8_t *dst, const uint8_t *src,         \
-                                  int stride, int hmode, int vmode, int rnd)\
+                                  ptrdiff_t stride, int hmode, int vmode,   \
+                                  int rnd)                                  \
 {                                                                           \
     OP ## vc1_mspel_mc(dst + 0, src + 0, stride, hmode, vmode, rnd);        \
     OP ## vc1_mspel_mc(dst + 8, src + 8, stride, hmode, vmode, rnd);        \

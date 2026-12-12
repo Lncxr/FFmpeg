@@ -355,13 +355,16 @@ static int connect_ports(AVFilterContext *ctx, AVFilterLink *link)
 
     s->nb_handles = s->nb_inputs == 1 && s->nb_outputs == 1 ? link->ch_layout.nb_channels : 1;
     s->handles    = av_calloc(s->nb_handles, sizeof(*s->handles));
-    if (!s->handles)
+    if (!s->handles) {
+        s->nb_handles = 0;
         return AVERROR(ENOMEM);
+    }
 
     for (i = 0; i < s->nb_handles; i++) {
         s->handles[i] = s->desc->instantiate(s->desc, link->sample_rate);
         if (!s->handles[i]) {
             av_log(ctx, AV_LOG_ERROR, "Could not instantiate plugin.\n");
+            s->nb_handles = i;
             return AVERROR_EXTERNAL;
         }
 
@@ -452,14 +455,15 @@ static int set_control(AVFilterContext *ctx, unsigned long port, LADSPA_Data val
 {
     LADSPAContext *s = ctx->priv;
     const char *label = s->desc->Label;
-    LADSPA_PortRangeHint *h = (LADSPA_PortRangeHint *)s->desc->PortRangeHints +
-                              s->icmap[port];
+    LADSPA_PortRangeHint *h;
 
     if (port >= s->nb_inputcontrols) {
         av_log(ctx, AV_LOG_ERROR, "Control c%ld is out of range [0 - %lu].\n",
                port, s->nb_inputcontrols);
         return AVERROR(EINVAL);
     }
+
+    h = (LADSPA_PortRangeHint *)s->desc->PortRangeHints + s->icmap[port];
 
     if (LADSPA_IS_HINT_BOUNDED_BELOW(h->HintDescriptor) &&
             value < h->LowerBound) {
@@ -702,7 +706,7 @@ static int query_formats(const AVFilterContext *ctx,
     AVFilterChannelLayouts *layouts;
     static const enum AVSampleFormat sample_fmts[] = {
         AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_NONE };
-    int ret = ff_set_common_formats_from_list2(ctx, cfg_in, cfg_out, sample_fmts);
+    int ret = ff_set_sample_formats_from_list2(ctx, cfg_in, cfg_out, sample_fmts);
     if (ret < 0)
         return ret;
 

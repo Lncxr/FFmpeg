@@ -26,11 +26,13 @@
  */
 
 #include "avfilter.h"
+#include "libavutil/pixfmt.h"
 
 /**
  * Special return code when activate() did not do anything.
  */
 #define FFERROR_NOT_READY FFERRTAG('N','R','D','Y')
+#define FFERROR_BUFFERSRC_EMPTY FFERRTAG('M','P','T','Y')
 
 /**
  * A filter pad used for either input or output.
@@ -204,6 +206,21 @@ static inline FilterLink* ff_filter_link(AVFilterLink *link)
  * should not be automatically propagated through it.
  */
 #define FF_FILTER_FLAG_HWFRAME_AWARE (1 << 0)
+
+/**
+ * The filter handles input frames whose size differs from the one its input
+ * link was configured with.
+ */
+#define FF_FILTER_FLAG_DYNAMIC_FRAME_SIZE   (1 << 1)
+
+/**
+ * The filter handles input frames whose pixel format differs from the one its
+ * input link was configured with.
+ */
+#define FF_FILTER_FLAG_DYNAMIC_FRAME_FORMAT (1 << 2)
+
+#define FF_FILTER_FLAG_DYNAMIC_FRAME_PARAMS (FF_FILTER_FLAG_DYNAMIC_FRAME_SIZE | \
+                                             FF_FILTER_FLAG_DYNAMIC_FRAME_FORMAT)
 
 /**
  * Find the index of a link.
@@ -476,7 +493,7 @@ static inline const FFFilter *fffilter(const AVFilter *f)
 #define AVFILTER_DEFINE_CLASS(fname) \
     AVFILTER_DEFINE_CLASS_EXT(fname, #fname, fname##_options)
 
-#define D2TS(d)      (isnan(d) ? AV_NOPTS_VALUE : (int64_t)(d))
+#define D2TS(d)      ((d) >= INT64_MIN && (d) < (double)INT64_MAX ? (int64_t)(d) : AV_NOPTS_VALUE)
 #define TS2D(ts)     ((ts) == AV_NOPTS_VALUE ? NAN : (double)(ts))
 #define TS2T(ts, tb) ((ts) == AV_NOPTS_VALUE ? NAN : (double)(ts) * av_q2d(tb))
 
@@ -493,6 +510,30 @@ static inline const FFFilter *fffilter(const AVFilter *f)
 void ff_filter_set_ready(AVFilterContext *filter, unsigned priority);
 
 /**
+ * Longest line, in bytes, that ff_filter_log_lines() passes to a single
+ * av_log() call. It leaves room for the log prefix in fixed-size line
+ * buffers such as the 1024-byte one of ffmpeg's -report callback.
+ */
+#define FF_FILTER_LOG_LINE_MAX 896
+
+struct AVBPrint;
+
+/**
+ * Log text built in an AVBPrint with one av_log() call per line, so that
+ * output from other threads cannot land in the middle of a line and every
+ * line gets its own prefix. Lines longer than FF_FILTER_LOG_LINE_MAX bytes
+ * are split before a space if there is one near the limit; no byte is lost.
+ *
+ * If the buffer is incomplete, the text it holds is logged, followed by a
+ * warning.
+ *
+ * @param ctx   logging context
+ * @param level log level of the text
+ * @param bp    text to log; a missing final newline is supplied
+ */
+void ff_filter_log_lines(void *ctx, int level, const struct AVBPrint *bp);
+
+/**
  * Get the number of frames available on the link.
  * @return the number of frames available in the link fifo.
  */
@@ -507,7 +548,7 @@ int ff_inlink_check_available_frame(AVFilterLink *link);
 
 /***
   * Get the number of samples available on the link.
-  * @return the numer of samples available on the link.
+  * @return the number of samples available on the link.
   */
 int ff_inlink_queued_samples(AVFilterLink *link);
 
@@ -553,6 +594,17 @@ int ff_inlink_consume_samples(AVFilterLink *link, unsigned min, unsigned max,
  * @return the frame at idx position in the link fifo.
  */
 AVFrame *ff_inlink_peek_frame(AVFilterLink *link, size_t idx);
+
+/**
+ * Check that a video frame has the size and pixel format its link was
+ * configured with.
+ *
+ * @param dynamic_flags FF_FILTER_FLAG_DYNAMIC_* flags of the parameters
+ *                      allowed to differ
+ * @return 0 if the frame matches, AVERROR(EINVAL) otherwise
+ */
+int ff_inlink_check_frame_params(AVFilterLink *link, const AVFrame *frame,
+                                 int dynamic_flags);
 
 /**
  * Make sure a frame is writable.
@@ -697,6 +749,19 @@ static inline void ff_outlink_set_status(AVFilterLink *link, int status, int64_t
 } while (0)
 
 /**
+ * Forward the frame_wanted_out flag from any of the output links to an input link.
+ * If the flag is set on any of the outputs, this macro will return immediately.
+ */
+#define FF_FILTER_FORWARD_WANTED_ANY(filter, inlink) do { \
+    for (unsigned i = 0; i < filter->nb_outputs; i++) { \
+        if (ff_outlink_frame_wanted(filter->outputs[i])) { \
+            ff_inlink_request_frame(inlink); \
+            return 0; \
+        } \
+    } \
+} while (0)
+
+/**
  * Check for flow control between input and output.
  * This is necessary for filters that may produce several output frames for
  * a single input event, otherwise they may produce them all at once,
@@ -734,6 +799,21 @@ int ff_filter_process_command(AVFilterContext *ctx, const char *cmd,
  * This number is always same or less than graph->nb_threads.
  */
 int ff_filter_get_nb_threads(AVFilterContext *ctx) av_pure;
+
+/**
+ * Compute the boundary index for a slice when work of size total is split
+ * into nb_jobs slices. Returns the first index of slice jobnr, so the slice
+ * jobnr covers [ff_slice_pos(total, jobnr, nb_jobs),
+ * ff_slice_pos(total, jobnr + 1, nb_jobs)).
+ *
+ * The multiplication is performed in 64bit to avoid signed overflow of the
+ * total * jobnr intermediate that would occur for large dimensions and many
+ * slice threads.
+ */
+static inline int ff_slice_pos(int total, int jobnr, int nb_jobs)
+{
+    return (int)((int64_t)total * jobnr / nb_jobs);
+}
 
 /**
  * Send a frame of data to the next filter.
@@ -793,15 +873,13 @@ int ff_append_inpad_free_name (AVFilterContext *f, AVFilterPad *p);
 int ff_append_outpad_free_name(AVFilterContext *f, AVFilterPad *p);
 
 /**
- * Tell if an integer is contained in the provided -1-terminated list of integers.
- * This is useful for determining (for instance) if an AVPixelFormat is in an
- * array of supported formats.
+ * Tell if a pixel format is contained in the provided AV_PIX_FMT_NONE-terminated list.
  *
  * @param fmt provided format
- * @param fmts -1-terminated list of formats
+ * @param fmts AV_PIX_FMT_NONE-terminated list of pixel formats
  * @return 1 if present, 0 if absent
  */
-int ff_fmt_is_in(int fmt, const int *fmts);
+int ff_pixfmt_is_in(enum AVPixelFormat fmt, const enum AVPixelFormat *fmts);
 
 int ff_filter_execute(AVFilterContext *ctx, avfilter_action_func *func,
                       void *arg, int *ret, int nb_jobs);

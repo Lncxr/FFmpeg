@@ -13,6 +13,49 @@ Go to @url{http://aomedia.org/} and follow the instructions for
 installing the library. Then pass @code{--enable-libaom} to configure to
 enable it.
 
+@section ARM ASTC Encoder
+
+FFmpeg can make use of the Arm ASTC Encoder library for ASTC image
+compression and decompression in the @code{libastcenc} encoder and
+decoder.
+
+Go to @url{https://github.com/ARM-software/astc-encoder} to obtain the
+sources. Version 5.4 or newer is required, because the wrappers use the
+four-argument @code{astcenc_context_alloc()} interface introduced in
+that release.
+
+The upstream build does not install the public header, and the library file
+name depends on the configured SIMD and linkage variants, so install the
+pieces manually in a layout that configure can detect: the header as
+@code{astcenc/astcenc.h} and a library that can be linked with
+@code{-lastcenc}. Keep the library's own file name, which is the SONAME
+recorded in the binary, and provide the plain name as an alias:
+
+@example
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DASTCENC_SHAREDLIB=ON
+cmake --build build
+install -Dm644 Source/astcenc.h /usr/local/include/astcenc/astcenc.h
+install -Dm755 build/Source/libastcenc-native-shared.so \
+              /usr/local/lib/libastcenc-native-shared.so
+ln -sf libastcenc-native-shared.so /usr/local/lib/libastcenc.so
+@end example
+
+Use the platform's shared library suffix, and adjust the built library name
+for other variants (for example @file{libastcenc-neon-shared.so} or a static
+@file{libastcenc.a}), or pass @code{--extra-cflags} and
+@code{--extra-ldflags} to configure if the files are installed elsewhere.
+Installing only under the plain name breaks linking at run time, and the
+installation directory has to be in the runtime loader's search path.
+
+On big-endian systems, also pass @code{-DASTCENC_ISA_NONE=ON} and
+@code{-DASTCENC_BIG_ENDIAN=ON} to CMake. For this variant, install
+@file{libastcenc-none-shared.so} under its own name and provide
+@file{libastcenc.so} as an alias, as in the example above.
+
+The library is licensed under Apache-2.0, which requires version 3 of
+the (L)GPL, so pass @code{--enable-version3} and
+@code{--enable-libastcenc} to configure to enable it.
+
 @section AMD AMF/VCE
 
 FFmpeg can use the AMD Advanced Media Framework library
@@ -29,6 +72,22 @@ Initialization of amf encoder occurs in this order:
 1) trying to initialize through dx11(only windows)
 2) trying to initialize through dx9(only windows)
 3) trying to initialize through vulkan
+
+An AMF device can also be derived from an existing Vulkan device. AMF requires the
+@code{VK_KHR_get_physical_device_properties2} and @code{VK_KHR_surface} instance
+extensions and the @code{VK_KHR_swapchain} device extension, which are not enabled
+by default; enable them through the Vulkan device options:
+@example
+ffmpeg -init_hw_device vulkan=vk,instance_extensions=VK_KHR_get_physical_device_properties2+VK_KHR_surface,device_extensions=VK_KHR_swapchain \
+       -init_hw_device amf=amf@@vk ...
+@end example
+If the Vulkan device uses custom queue lock callbacks, they must allow
+holding the locks of several queues at the same time; a single
+non-recursive mutex shared between queues cannot be used.
+Some AMF runtimes cannot use Vulkan devices whose queues were created with
+nonzero creation flags, such as internally synchronized queues; Vulkan devices
+with reduced queue counts (e.g. created with @code{limit_queues}) should not
+be used for derivation.
 
 To use h.264(AMD VCE) encoder on linux amdgru-pro version 19.20+ and amf-amdgpu-pro
 package(amdgru-pro contains, but does not install automatically) are required.
@@ -162,7 +221,7 @@ Then pass @code{--enable-libmp3lame} to configure to enable it.
 
 @section LCEVCdec
 
-FFmpeg can make use of the liblcevc_dec library for LCEVC enhacement layer
+FFmpeg can make use of the liblcevc_dec library for LCEVC enhancement layer
 decoding on supported bitstreams.
 
 Go to @url{https://github.com/v-novaltd/LCEVCdec} and follow the instructions
@@ -204,6 +263,39 @@ enable it.
 FFmpeg can make use of this library, originating in Modplug-XMMS, to read from MOD-like music files.
 See @url{https://github.com/Konstanty/libmodplug}. Pass @code{--enable-libmodplug} to configure to
 enable it.
+
+@section ONNX Runtime
+
+FFmpeg can make use of the ONNX Runtime library as a backend for DNN based filters.
+
+Go to @url{https://onnxruntime.ai/} and follow the instructions for installing
+the library. Pre-built packages are available for various platforms.
+
+Configure FFmpeg with ONNX Runtime support:
+
+@example
+./configure \
+    --enable-libonnxruntime \
+    --extra-cflags="-I/path/to/onnxruntime/include" \
+    --extra-ldflags="-L/path/to/onnxruntime/lib"
+@end example
+
+On ELF-based systems (Linux, BSD) you may also want to embed the
+library search path so that the installed @file{ffmpeg} binary finds the
+shared library at run time without setting @env{LD_LIBRARY_PATH}:
+
+@example
+./configure \
+    --enable-libonnxruntime \
+    --extra-cflags="-I/path/to/onnxruntime/include" \
+    --extra-ldflags="-L/path/to/onnxruntime/lib -Wl,-rpath,/path/to/onnxruntime/lib"
+@end example
+
+The @code{-Wl,-rpath} flag is ELF-specific and should be omitted on
+other platforms (Windows, macOS).
+
+For MinGW GCC builds, add the @code{-D_stdcall=__stdcall} flag for compatibility
+with ONNX Runtime headers.
 
 @section OpenCORE, VisualOn, and Fraunhofer libraries
 
@@ -250,6 +342,22 @@ Go to @url{http://sourceforge.net/projects/opencore-amr/} and follow the
 instructions for installing the library.
 Then pass @code{--enable-libfdk-aac} to configure to enable it.
 
+@subsection Fraunhofer xHE-AAC library
+
+FFmpeg can make use of the Fraunhofer xHE-AAC library for xHE-AAC encoding.
+
+Go to @url{http://sourceforge.net/projects/opencore-amr/} and follow the
+instructions for installing the library.
+Then pass @code{--enable-libfdk-xhe-aac} to configure to enable it.
+
+@subsection Fraunhofer MPEG-H 3D Audio decoder library
+
+FFmpeg can make use of the Fraunhofer MPEG-H decoder library for MPEG-H 3DA decoding.
+
+Go to @url{https://github.com/Fraunhofer-IIS/mpeghdec} and follow the
+instructions for installing the library.
+Then pass @code{--enable-libmpeghdec --enable-nonfree} to configure to enable it.
+
 @subsection LC3 library
 
 FFmpeg can make use of the Google LC3 library for LC3 decoding & encoding.
@@ -293,6 +401,15 @@ FFmpeg can make use of the Scalable Video Technology for AV1 library for AV1 enc
 
 Go to @url{https://gitlab.com/AOMediaCodec/SVT-AV1/} and follow the instructions
 for installing the library. Then pass @code{--enable-libsvtav1} to configure to
+enable it.
+
+@section SVT-JPEG-XS
+
+FFmpeg can make use of the Scalable Video Technology for JPEG-XS library for JPEG-XS
+decoding and encoding.
+
+Go to @url{https://github.com/OpenVisualCloud/SVT-JPEG-XS} and follow the instructions
+for installing the library. Then pass @code{--enable-libsvtjpegxs} to configure to
 enable it.
 
 @section TwoLAME
@@ -428,6 +545,8 @@ library:
 @item ADS/SS2                   @tab   @tab X
     @tab Audio format used on the PS2.
 @item APNG                      @tab X @tab X
+@item .astc                     @tab X @tab X
+    @tab Raw ASTC texture container.
 @item ASF                       @tab X @tab X
     @tab Advanced / Active Streaming Format.
 @item AST                       @tab X @tab X
@@ -547,6 +666,8 @@ library:
     @tab A format used by libvpx
 @item Internet Video Recording  @tab   @tab X
 @item IRCAM                     @tab X @tab X
+@item JPEG Multi-Picture Format @tab X @tab X
+    @tab Includes JPEG Ultra HDR (ISO 21496-1 gain map) images.
 @item LAF                       @tab   @tab X
     @tab Limitless Audio Format
 @item LATM                      @tab X @tab X
@@ -583,7 +704,9 @@ library:
 @item MPEG-1 System             @tab X @tab X
     @tab muxed audio and video, VCD format supported
 @item MPEG-PS (program stream)  @tab X @tab X
-    @tab also known as @code{VOB} file, SVCD and DVD format supported
+    @tab also known as @code{VOB} file, SVCD and DVD format supported.
+         Additionally supports ADS PCM and PSX ADPCM in private streams with
+         @code{0xa0} or @code{0xa1} headers.
 @item MPEG-TS (transport stream) @tab X @tab X
     @tab also known as DVB Transport Stream
 @item MPEG-4                    @tab X @tab X
@@ -638,6 +761,7 @@ library:
 @item raw E-AC-3                @tab X @tab X
 @item raw EVC                   @tab X @tab X
 @item raw FLAC                  @tab X @tab X
+@item raw G.728                 @tab   @tab X
 @item raw GSM                   @tab   @tab X
 @item raw H.261                 @tab X @tab X
 @item raw H.263                 @tab X @tab X
@@ -732,6 +856,7 @@ library:
 @item SoX native format         @tab X @tab X
 @item SUN AU format             @tab X @tab X
 @item SUP raw PGS subtitles     @tab X @tab X
+@item Super Audio CD (SACD)     @tab   @tab X
 @item SVAG                      @tab   @tab X
     @tab Audio format used in Konami PS2 games.
 @item TDSC                      @tab   @tab X
@@ -762,6 +887,8 @@ library:
     @tab Multimedia format used in Westwood Studios games.
 @item Wideband Single-bit Data (WSD) @tab   @tab X
 @item WVE                       @tab   @tab X
+@item KTX                       @tab X @tab X
+    @tab Khronos Texture 1.0 container for ASTC.
 @item Konami XMD                @tab   @tab X
 @item XMV                       @tab   @tab X
     @tab Microsoft video container used in Xbox games.
@@ -790,6 +917,8 @@ following image formats are supported:
 @item animated GIF @tab X @tab X
 @item APNG         @tab X @tab X
     @tab Animated Portable Network Graphics
+@item ASTC         @tab E @tab E
+    @tab Adaptive Scalable Texture Compression, through external library libastcenc
 @item BMP          @tab X @tab X
     @tab Microsoft BMP image
 @item BRender PIX  @tab   @tab X
@@ -810,6 +939,8 @@ following image formats are supported:
     @tab Progressive JPEG is not supported.
 @item JPEG 2000    @tab X @tab X
 @item JPEG-LS      @tab X @tab X
+@item JPEG-XS      @tab E @tab E
+    @tab Supported through external library libsvtjpegxs
 @item LJPEG        @tab X @tab
     @tab Lossless JPEG
 @item Media 100    @tab   @tab X
@@ -845,6 +976,8 @@ following image formats are supported:
     @tab V.Flash PTX format
 @item QOI          @tab X @tab X
     @tab Quite OK Image format
+@item RW2          @tab   @tab X
+    @tab Panasonic raw image, RawFormat 8 only
 @item SGI          @tab X @tab X
     @tab SGI RGB image format
 @item Sun Rasterfile  @tab X @tab X
@@ -897,6 +1030,8 @@ following image formats are supported:
 @item Apple QuickDraw        @tab     @tab  X
     @tab fourcc: qdrw
 @item APV                    @tab     @tab  X
+@item Argonaut Games Creature Shock video  @tab     @tab  X
+    @tab Video encoding used by the Creature Shock game.
 @item Argonaut Video         @tab     @tab  X
     @tab Used in some Argonaut games.
 @item Asus v1                @tab  X  @tab  X
@@ -916,8 +1051,6 @@ following image formats are supported:
     @tab Supported through external libraries libaom, libdav1d, librav1e and libsvtav1
 @item Avid 1:1 10-bit RGB Packer  @tab  X  @tab  X
     @tab fourcc: AVrp
-@item AVS (Audio Video Standard) video  @tab     @tab  X
-    @tab Video encoding used by the Creature Shock game.
 @item AVS2-P2/IEEE1857.4     @tab  E  @tab  E
     @tab Supported through external libraries libxavs2 and libdavs2
 @item AVS3-P2/IEEE1857.10    @tab     @tab  E
@@ -944,7 +1077,8 @@ following image formats are supported:
 @item CDXL                   @tab     @tab  X
     @tab Amiga CD video codec
 @item Chinese AVS video      @tab  E  @tab  X
-    @tab AVS1-P2, JiZhun profile, encoding through external library libxavs
+    @tab AVS1-P2/P16 (JiZhun and Broadcasting) decoding,
+          AVS1-P2 encoding through external library libxavs
 @item Delphine Software International CIN video  @tab     @tab  X
     @tab Codec used in Delphine Software International games.
 @item Discworld II BMV Video @tab     @tab  X
@@ -1006,7 +1140,8 @@ following image formats are supported:
 @item H.263 / H.263-1996     @tab  X  @tab  X
 @item H.263+ / H.263-1998 / H.263 version 2  @tab  X  @tab  X
 @item H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10  @tab  E  @tab  X
-    @tab encoding supported through external library libx264 and OpenH264
+    @tab encoding supported through external library libx264 and OpenH264,
+          decoding supports data partitioning
 @item HEVC                   @tab  X  @tab  X
     @tab encoding supported through external library libx265 and libkvazaar
 @item HNM version 4          @tab     @tab  X
@@ -1023,6 +1158,8 @@ following image formats are supported:
 @item IFF ByteRun1           @tab     @tab  X
     @tab IFF run length encoded bitmap
 @item Infinity IMM4          @tab     @tab  X
+@item Infinity IMM5          @tab     @tab  X
+@item Infinity IMM6          @tab     @tab  X
 @item Intel H.263            @tab     @tab  X
 @item Intel Indeo 2          @tab     @tab  X
 @item Intel Indeo 3          @tab     @tab  X
@@ -1215,6 +1352,7 @@ following image formats are supported:
 @item ADPCM IMA Acorn Replay @tab     @tab  X
 @item ADPCM IMA AMV          @tab  X  @tab  X
     @tab Used in AMV files
+@item ADPCM IMA Citrix       @tab     @tab  X
 @item ADPCM IMA Cunning Developments  @tab     @tab  X
 @item ADPCM IMA Electronic Arts EACS  @tab     @tab  X
 @item ADPCM IMA Electronic Arts SEAD  @tab     @tab  X
@@ -1243,6 +1381,8 @@ following image formats are supported:
 @item ADPCM Nintendo THP  @tab     @tab  X
 @item ADPCM Playstation      @tab     @tab  X
 @item ADPCM QT IMA           @tab  X  @tab  X
+@item ADPCM Rhetorex         @tab     @tab  X
+@item ADPCM Sanyo            @tab     @tab  X
 @item ADPCM SEGA CRI ADX     @tab  X  @tab  X
     @tab Used in Sega Dreamcast games.
 @item ADPCM Shockwave Flash  @tab  X  @tab  X
@@ -1274,8 +1414,6 @@ following image formats are supported:
 @item Bink Audio             @tab     @tab  X
     @tab Used in Bink and Smacker files in many games.
 @item Bonk audio             @tab     @tab  X
-@item CELT                   @tab     @tab  E
-    @tab decoding supported through external library libcelt
 @item codec2                 @tab  E  @tab  E
     @tab en/decoding supported through external library libcodec2
 @item CRI HCA                @tab     @tab X
@@ -1306,7 +1444,7 @@ following image formats are supported:
     @tab Used in Origin's Wing Commander IV AVI files.
 @item DPCM Xilam DERF        @tab     @tab  X
 @item DSD (Direct Stream Digital), least significant bit first  @tab  @tab  X
-@item DSD (Direct Stream Digital), most significant bit first   @tab  @tab  X
+@item DSD (Direct Stream Digital), most significant bit first   @tab  X  @tab  X
 @item DSD (Direct Stream Digital), least significant bit first, planar  @tab  @tab  X
 @item DSD (Direct Stream Digital), most significant bit first, planar   @tab  @tab  X
 @item DSP Group TrueSpeech   @tab     @tab  X
@@ -1317,6 +1455,7 @@ following image formats are supported:
 @item FLAC (Free Lossless Audio Codec)  @tab  X  @tab  IX
 @item FTR Voice              @tab     @tab  X
 @item G.723.1                @tab X   @tab  X
+@item G.728                  @tab     @tab  X
 @item G.729                  @tab     @tab  X
 @item GSM                    @tab  E  @tab  X
     @tab encoding supported through external library libgsm
@@ -1341,6 +1480,8 @@ following image formats are supported:
 @item MP3 (MPEG audio layer 3)  @tab  E  @tab IX
     @tab encoding supported through external library LAME, ADU MP3 and MP3onMP4 also supported
 @item MPEG-4 Audio Lossless Coding (ALS)  @tab     @tab  X
+@item MPEG-H 3D Audio        @tab     @tab  E
+    @tab decoding supported through external library libmpeghdec
 @item MobiClip FastAudio     @tab     @tab  X
 @item Musepack SV7           @tab     @tab  X
 @item Musepack SV8           @tab     @tab  X
@@ -1369,7 +1510,9 @@ following image formats are supported:
 @item PCM signed 24-bit little-endian  @tab  X  @tab  X
 @item PCM signed 32-bit big-endian  @tab  X  @tab  X
 @item PCM signed 32-bit little-endian  @tab  X  @tab  X
+@item PCM signed 16/20/24-bit big-endian for DVD-Audio  @tab     @tab  X
 @item PCM signed 16/20/24-bit big-endian in MPEG-TS  @tab     @tab  X
+@item PCM signed 16/20/24-bit big-endian for PAMF streams  @tab     @tab  X
 @item PCM unsigned 8-bit     @tab  X  @tab  X
 @item PCM unsigned 16-bit big-endian  @tab  X  @tab  X
 @item PCM unsigned 16-bit little-endian  @tab  X  @tab  X
@@ -1520,7 +1663,6 @@ performance on systems without hardware floating point support).
 @item LIBCDIO           @tab X
 @item LIBDC1394         @tab X      @tab
 @item OpenAL            @tab X
-@item OpenGL            @tab        @tab X
 @item OSS               @tab X      @tab X
 @item PulseAudio        @tab X      @tab X
 @item SDL               @tab        @tab X

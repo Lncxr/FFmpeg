@@ -35,7 +35,7 @@
 #include <stddef.h>
 #include <string.h>
 
-#include "libavutil/emms.h"
+#include "libavutil/attributes.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
 #include "libavutil/mem_internal.h"
@@ -46,7 +46,6 @@
 #include "decode.h"
 #include "get_bits.h"
 #include "hpeldsp.h"
-#include "internal.h"
 #include "jpegquanttables.h"
 #include "mathops.h"
 #include "progressframe.h"
@@ -95,6 +94,8 @@ typedef struct Vp3Fragment {
 
 static int theora_decode_header(AVCodecContext *avctx, GetBitContext *gb);
 static int theora_decode_tables(AVCodecContext *avctx, GetBitContext *gb);
+static int theora_reinit(AVCodecContext *avctx, uint8_t *headers,
+                         int headers_size);
 
 
 /* There are 6 preset schemes, plus a free-form scheme */
@@ -217,7 +218,6 @@ typedef struct Vp3DecodeContext {
 
     int qps[3];
     int nqps;
-    int last_qps[3];
 
     int superblock_count;
     int y_superblock_width;
@@ -304,6 +304,13 @@ typedef struct Vp3DecodeContext {
      */
     CoeffVLCs *coeff_vlc;
 
+    /**
+     * Headers taken from packet side data, NULL while the codec extradata
+     * applies; a RefStruct reference, padded for the bit reader.
+     */
+    uint8_t *headers;
+    int headers_size;
+
     /* these arrays need to be on 16-byte boundaries since SSE2 operations
      * index into them */
     DECLARE_ALIGNED(16, int16_t, qmat)[3][2][3][64];     ///< qmat[qpi][is_inter][plane]
@@ -324,7 +331,7 @@ typedef struct Vp3DecodeContext {
     HuffTable huffman_table[5 * 16];
 
     uint8_t filter_limit_values[64];
-    DECLARE_ALIGNED(8, int, bounding_values_array)[256 + 2];
+    DECLARE_ALIGNED(16, int, bounding_values_array)[256 + 4];
 
     VP4Predictor * dc_pred_row; /* dc_pred_row[y_superblock_width * 4] */
 } Vp3DecodeContext;
@@ -349,7 +356,7 @@ static av_cold void free_tables(AVCodecContext *avctx)
     av_freep(&s->motion_val[1]);
 }
 
-static void vp3_decode_flush(AVCodecContext *avctx)
+static av_cold void vp3_decode_flush(AVCodecContext *avctx)
 {
     Vp3DecodeContext *s = avctx->priv_data;
 
@@ -371,6 +378,7 @@ static av_cold int vp3_decode_end(AVCodecContext *avctx)
     vp3_decode_flush(avctx);
 
     av_refstruct_unref(&s->coeff_vlc);
+    av_refstruct_unref(&s->headers);
 
     return 0;
 }
@@ -944,7 +952,8 @@ static int unpack_vectors(Vp3DecodeContext *s, GetBitContext *gb)
                         last_gold_motion_x = motion_x[0] = vp4_get_mv(gb, 0, last_gold_motion_x);
                         last_gold_motion_y = motion_y[0] = vp4_get_mv(gb, 1, last_gold_motion_y);
                         break;
-                    } /* otherwise fall through */
+                    }
+                    av_fallthrough;
                 case MODE_INTER_PLUS_MV:
                     /* all 6 fragments use the same motion vector */
                     if (coding_mode == 0) {
@@ -1897,14 +1906,11 @@ static void vp3_draw_horiz_band(Vp3DecodeContext *s, int y)
     int offset[AV_NUM_DATA_POINTERS];
 
     if (HAVE_THREADS && s->avctx->active_thread_type & FF_THREAD_FRAME) {
-        int y_flipped = s->flipped_image ? s->height - y : y;
-
         /* At the end of the frame, report INT_MAX instead of the height of
          * the frame. This makes the other threads' ff_thread_await_progress()
          * calls cheaper, because they don't have to clip their values. */
         ff_progress_frame_report(&s->current_frame,
-                                 y_flipped == s->height ? INT_MAX
-                                                        : y_flipped - 1);
+                                 y == s->height ? INT_MAX : y - 1);
     }
 
     if (!s->avctx->draw_horiz_band)
@@ -1924,7 +1930,6 @@ static void vp3_draw_horiz_band(Vp3DecodeContext *s, int y)
     for (int i = 3; i < AV_NUM_DATA_POINTERS; i++)
         offset[i] = 0;
 
-    emms_c();
     s->avctx->draw_horiz_band(s->avctx, s->current_frame.f, offset, y, 3, h);
 }
 
@@ -2030,7 +2035,7 @@ static int vp4_mc_loop_filter(Vp3DecodeContext *s, int plane, int motion_x, int 
              plane_height);
 
 #define safe_loop_filter(name, ptr, stride, bounding_values) \
-    if ((uintptr_t)(ptr) & 7) \
+    if (VP3_LOOP_FILTER_NO_UNALIGNED_SUPPORT && (uintptr_t)(ptr) & 7) \
         s->vp3dsp.name##_unaligned(ptr, stride, bounding_values); \
     else \
         s->vp3dsp.name(ptr, stride, bounding_values);
@@ -2384,7 +2389,7 @@ static av_cold int vp3_decode_init(AVCodecContext *avctx)
     avctx->chroma_sample_location = AVCHROMA_LOC_CENTER;
     ff_hpeldsp_init(&s->hdsp, avctx->flags | AV_CODEC_FLAG_BITEXACT);
     ff_videodsp_init(&s->vdsp, 8);
-    ff_vp3dsp_init(&s->vp3dsp, avctx->flags);
+    ff_vp3dsp_init(&s->vp3dsp);
 
     for (int i = 0; i < 64; i++) {
 #define TRANSPOSE(x) (((x) >> 3) | (((x) & 7) << 3))
@@ -2458,7 +2463,9 @@ static av_cold int vp3_decode_init(AVCodecContext *avctx)
         }
     }
 
-    if (!avctx->internal->is_copy) {
+    /* The first thread's tables may be another link's than these headers'. */
+    if (s->headers ||
+        ff_thread_sync_ref(avctx, offsetof(Vp3DecodeContext, coeff_vlc)) != FF_THREAD_IS_COPY) {
         CoeffVLCs *vlcs = av_refstruct_alloc_ext(sizeof(*s->coeff_vlc), 0,
                                                  NULL, free_vlc_tables);
         if (!vlcs)
@@ -2500,25 +2507,11 @@ static av_cold int vp3_decode_init(AVCodecContext *avctx)
     return allocate_tables(avctx);
 }
 
-/// Release and shuffle frames after decode finishes
-static void update_frames(AVCodecContext *avctx)
-{
-    Vp3DecodeContext *s = avctx->priv_data;
-
-    if (s->keyframe)
-        ff_progress_frame_replace(&s->golden_frame, &s->current_frame);
-
-    /* shuffle frames */
-    ff_progress_frame_unref(&s->last_frame);
-    FFSWAP(ProgressFrame, s->last_frame, s->current_frame);
-}
-
 #if HAVE_THREADS
 static void ref_frames(Vp3DecodeContext *dst, const Vp3DecodeContext *src)
 {
     ff_progress_frame_replace(&dst->current_frame, &src->current_frame);
     ff_progress_frame_replace(&dst->golden_frame,  &src->golden_frame);
-    ff_progress_frame_replace(&dst->last_frame,    &src->last_frame);
 }
 
 static int vp3_update_thread_context(AVCodecContext *dst, const AVCodecContext *src)
@@ -2527,21 +2520,21 @@ static int vp3_update_thread_context(AVCodecContext *dst, const AVCodecContext *
     const Vp3DecodeContext *s1 = src->priv_data;
     int qps_changed = 0;
 
-    av_refstruct_replace(&s->coeff_vlc, s1->coeff_vlc);
+#if CONFIG_THEORA_DECODER
+    /* A thread before this one took up the headers of a new logical stream;
+     * if they fail, data packets are rejected until a packet of this thread
+     * brings new ones. */
+    if (s1->headers && s->headers != s1->headers)
+        theora_reinit(dst, s1->headers, s1->headers_size);
+#endif
 
     // copy previous frame data
     ref_frames(s, s1);
-    if (!s1->current_frame.f ||
-        s->width != s1->width || s->height != s1->height) {
-        return -1;
-    }
 
     if (s != s1) {
-        s->keyframe = s1->keyframe;
-
         // copy qscale data if necessary
         for (int i = 0; i < 3; i++) {
-            if (s->qps[i] != s1->qps[1]) {
+            if (s->qps[i] != s1->qps[i]) {
                 qps_changed = 1;
                 memcpy(&s->qmat[i], &s1->qmat[i], sizeof(s->qmat[i]));
             }
@@ -2553,12 +2546,9 @@ static int vp3_update_thread_context(AVCodecContext *dst, const AVCodecContext *
 
         if (qps_changed) {
             memcpy(s->qps,      s1->qps,      sizeof(s->qps));
-            memcpy(s->last_qps, s1->last_qps, sizeof(s->last_qps));
             s->nqps = s1->nqps;
         }
     }
-
-    update_frames(dst);
     return 0;
 }
 #endif
@@ -2571,6 +2561,30 @@ static int vp3_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     Vp3DecodeContext *s = avctx->priv_data;
     GetBitContext gb;
     int ret;
+
+#if CONFIG_THEORA_DECODER
+    if (s->theora) {
+        size_t new_headers_size;
+        const uint8_t *new_headers = av_packet_get_side_data(avpkt,
+                                                             AV_PKT_DATA_NEW_EXTRADATA,
+                                                             &new_headers_size);
+        if (new_headers) {
+            uint8_t *headers;
+
+            if (new_headers_size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)
+                return AVERROR_INVALIDDATA;
+            headers = av_refstruct_allocz(new_headers_size +
+                                          AV_INPUT_BUFFER_PADDING_SIZE);
+            if (!headers)
+                return AVERROR(ENOMEM);
+            memcpy(headers, new_headers, new_headers_size);
+            ret = theora_reinit(avctx, headers, new_headers_size);
+            av_refstruct_unref(&headers);
+            if (ret < 0)
+                return ret;
+        }
+    }
+#endif
 
     if ((ret = init_get_bits8(&gb, buf, buf_size)) < 0)
         return ret;
@@ -2620,8 +2634,10 @@ static int vp3_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     }
     if (!s->theora)
         skip_bits(&gb, 1);
+
+    int last_qps[3];
     for (int i = 0; i < 3; i++)
-        s->last_qps[i] = s->qps[i];
+        last_qps[i] = s->qps[i];
 
     s->nqps = 0;
     do {
@@ -2638,26 +2654,26 @@ static int vp3_decode_frame(AVCodecContext *avctx, AVFrame *frame,
                           avctx->skip_loop_filter >= (s->keyframe ? AVDISCARD_ALL
                                                                   : AVDISCARD_NONKEY);
 
-    if (s->qps[0] != s->last_qps[0])
+    if (s->qps[0] != last_qps[0])
         init_loop_filter(s);
 
     for (int i = 0; i < s->nqps; i++)
         // reinit all dequantizers if the first one changed, because
         // the DC of the first quantizer must be used for all matrices
-        if (s->qps[i] != s->last_qps[i] || s->qps[0] != s->last_qps[0])
+        if (s->qps[i] != last_qps[i] || s->qps[0] != last_qps[0])
             init_dequantizer(s, i);
 
     if (avctx->skip_frame >= AVDISCARD_NONKEY && !s->keyframe)
         return buf_size;
 
-    ff_progress_frame_unref(&s->current_frame);
-    ret = ff_progress_frame_get_buffer(avctx, &s->current_frame,
+    ret = ff_progress_frame_get_buffer(avctx, &s->last_frame,
                                        AV_GET_BUFFER_FLAG_REF);
     if (ret < 0) {
         // Don't goto error here, as one can't report progress on or
         // unref a non-existent frame.
         return ret;
     }
+    FFSWAP(ProgressFrame, s->last_frame, s->current_frame);
     s->current_frame.f->pict_type = s->keyframe ? AV_PICTURE_TYPE_I
                                                 : AV_PICTURE_TYPE_P;
     if (s->keyframe)
@@ -2682,7 +2698,8 @@ static int vp3_decode_frame(AVCodecContext *avctx, AVFrame *frame,
 #if !CONFIG_VP4_DECODER
                 if (version >= 2) {
                     av_log(avctx, AV_LOG_ERROR, "This build does not support decoding VP4.\n");
-                    return AVERROR_DECODER_NOT_FOUND;
+                    ret = AVERROR_DECODER_NOT_FOUND;
+                    goto error;
                 }
 #endif
                 s->version = version;
@@ -2713,13 +2730,14 @@ static int vp3_decode_frame(AVCodecContext *avctx, AVFrame *frame,
                 mb_height_mul = get_bits(&gb, 5);
                 mb_height_div = get_bits(&gb, 3);
                 if (mb_width_mul != 1 || mb_width_div != 1 || mb_height_mul != 1 || mb_height_div != 1)
-                    avpriv_request_sample(s->avctx, "unexpected macroblock dimension multipler/divider");
+                    avpriv_request_sample(s->avctx, "unexpected macroblock dimension multiplier/divider");
 
                 if (get_bits(&gb, 2))
                     avpriv_request_sample(s->avctx, "unknown bits");
             }
 #endif
         }
+        ff_progress_frame_replace(&s->golden_frame, &s->current_frame);
     } else {
         if (!s->golden_frame.f) {
             av_log(s->avctx, AV_LOG_WARNING,
@@ -2797,6 +2815,8 @@ static int vp3_decode_frame(AVCodecContext *avctx, AVFrame *frame,
         }
     vp3_draw_horiz_band(s, s->height);
 
+    ff_progress_frame_unref(&s->last_frame);
+
     /* output frame, offset as needed */
     if ((ret = av_frame_ref(frame, s->current_frame.f)) < 0)
         return ret;
@@ -2808,16 +2828,11 @@ static int vp3_decode_frame(AVCodecContext *avctx, AVFrame *frame,
 
     *got_frame = 1;
 
-    if (!HAVE_THREADS || !(s->avctx->active_thread_type & FF_THREAD_FRAME))
-        update_frames(avctx);
-
     return buf_size;
 
 error:
     ff_progress_frame_report(&s->current_frame, INT_MAX);
-
-    if (!HAVE_THREADS || !(s->avctx->active_thread_type & FF_THREAD_FRAME))
-        av_frame_unref(s->current_frame.f);
+    ff_progress_frame_unref(&s->last_frame);
 
     return ret;
 }
@@ -2899,6 +2914,8 @@ static int theora_decode_header(AVCodecContext *avctx, GetBitContext *gb)
     if (av_image_check_size(visible_width, visible_height, 0, avctx) < 0 ||
         visible_width  + offset_x > s->width ||
         visible_height + offset_y > s->height ||
+        visible_width  + 512 < s->width  ||
+        visible_height + 512 < s->height ||
         visible_width < 18
     ) {
         av_log(avctx, AV_LOG_ERROR,
@@ -3080,7 +3097,9 @@ static int theora_decode_tables(AVCodecContext *avctx, GetBitContext *gb)
     return 0;
 }
 
-static av_cold int theora_decode_init(AVCodecContext *avctx)
+static av_cold int theora_init_from_headers(AVCodecContext *avctx,
+                                            const uint8_t *headers,
+                                            int headers_size)
 {
     Vp3DecodeContext *s = avctx->priv_data;
     GetBitContext gb;
@@ -3093,12 +3112,12 @@ static av_cold int theora_decode_init(AVCodecContext *avctx)
 
     s->theora = 1;
 
-    if (!avctx->extradata_size) {
+    if (!headers_size) {
         av_log(avctx, AV_LOG_ERROR, "Missing extradata!\n");
         return -1;
     }
 
-    if (avpriv_split_xiph_headers(avctx->extradata, avctx->extradata_size,
+    if (avpriv_split_xiph_headers(headers, headers_size,
                                   42, header_start, header_len) < 0) {
         av_log(avctx, AV_LOG_ERROR, "Corrupt extradata\n");
         return -1;
@@ -3148,6 +3167,35 @@ static av_cold int theora_decode_init(AVCodecContext *avctx)
     }
 
     return vp3_decode_init(avctx);
+}
+
+static av_cold int theora_decode_init(AVCodecContext *avctx)
+{
+    return theora_init_from_headers(avctx, avctx->extradata,
+                                    avctx->extradata_size);
+}
+
+/**
+ * Set the decoder up again from the headers of a new logical stream, taking
+ * a reference to them.
+ */
+static int theora_reinit(AVCodecContext *avctx, uint8_t *headers,
+                         int headers_size)
+{
+    Vp3DecodeContext *s = avctx->priv_data;
+    int ret;
+
+    vp3_decode_end(avctx);
+    av_refstruct_replace(&s->headers, headers);
+    s->headers_size = headers_size;
+    ret = theora_init_from_headers(avctx, s->headers, s->headers_size);
+    if (ret < 0) {
+        vp3_decode_end(avctx);
+        /* Kept, so that the next frame thread rejects this stream too. */
+        av_refstruct_replace(&s->headers, headers);
+    }
+
+    return ret;
 }
 
 const FFCodec ff_theora_decoder = {

@@ -20,6 +20,8 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include "config_components.h"
+
 #include "avcodec.h"
 #include "internal.h"
 #include "mpeg4videodec.h"
@@ -33,7 +35,7 @@ static int nvdec_mpeg4_start_frame(AVCodecContext *avctx,
                                    const uint8_t *buffer, uint32_t size)
 {
     Mpeg4DecContext *m = avctx->priv_data;
-    MpegEncContext *s = &m->m;
+    MPVContext *const s = &m->h.c;
 
     NVDECContext      *ctx = avctx->internal->hwaccel_priv_data;
     CUVIDPICPARAMS     *pp = &ctx->pic_params;
@@ -73,7 +75,7 @@ static int nvdec_mpeg4_start_frame(AVCodecContext *avctx,
             .quant_type                   = m->mpeg_quant,
             .quarter_sample               = s->quarter_sample,
             .short_video_header           = avctx->codec->id == AV_CODEC_ID_H263,
-            .divx_flags                   = s->divx_packed ? 5 : 0,
+            .divx_flags                   = m->h.divx_packed ? 5 : 0,
 
             .vop_coding_type              = s->pict_type - AV_PICTURE_TYPE_I,
             .vop_coded                    = 1,
@@ -106,10 +108,18 @@ static int nvdec_mpeg4_decode_slice(AVCodecContext *avctx, const uint8_t *buffer
 }
 
 static int nvdec_mpeg4_frame_params(AVCodecContext *avctx,
-                                  AVBufferRef *hw_frames_ctx)
+                                    AVBufferRef *hw_frames_ctx,
+                                    enum AVPixelFormat hw_format)
 {
     // Each frame can at most have one P and one B reference
-    return ff_nvdec_frame_params(avctx, hw_frames_ctx, 2, 0);
+    return ff_nvdec_frame_params(avctx, hw_frames_ctx, hw_format, 2, 0);
+}
+
+#if CONFIG_MPEG4_NVDEC_HWACCEL
+static int nvdec_mpeg4_cuda_frame_params(AVCodecContext *avctx,
+                                         AVBufferRef *hw_frames_ctx)
+{
+    return nvdec_mpeg4_frame_params(avctx, hw_frames_ctx, AV_PIX_FMT_CUDA);
 }
 
 const FFHWAccel ff_mpeg4_nvdec_hwaccel = {
@@ -120,8 +130,31 @@ const FFHWAccel ff_mpeg4_nvdec_hwaccel = {
     .start_frame          = nvdec_mpeg4_start_frame,
     .end_frame            = ff_nvdec_simple_end_frame,
     .decode_slice         = nvdec_mpeg4_decode_slice,
-    .frame_params         = nvdec_mpeg4_frame_params,
+    .frame_params         = nvdec_mpeg4_cuda_frame_params,
     .init                 = ff_nvdec_decode_init,
     .uninit               = ff_nvdec_decode_uninit,
     .priv_data_size       = sizeof(NVDECContext),
 };
+#endif
+
+#if CONFIG_MPEG4_NVDEC_CUARRAY_HWACCEL
+static int nvdec_mpeg4_cuarray_frame_params(AVCodecContext *avctx,
+                                            AVBufferRef *hw_frames_ctx)
+{
+    return nvdec_mpeg4_frame_params(avctx, hw_frames_ctx, AV_PIX_FMT_CUARRAY);
+}
+
+const FFHWAccel ff_mpeg4_nvdec_cuarray_hwaccel = {
+    .p.name               = "mpeg4_nvdec_cuarray",
+    .p.type               = AVMEDIA_TYPE_VIDEO,
+    .p.id                 = AV_CODEC_ID_MPEG4,
+    .p.pix_fmt            = AV_PIX_FMT_CUARRAY,
+    .start_frame          = nvdec_mpeg4_start_frame,
+    .end_frame            = ff_nvdec_simple_end_frame,
+    .decode_slice         = nvdec_mpeg4_decode_slice,
+    .frame_params         = nvdec_mpeg4_cuarray_frame_params,
+    .init                 = ff_nvdec_decode_init,
+    .uninit               = ff_nvdec_decode_uninit,
+    .priv_data_size       = sizeof(NVDECContext),
+};
+#endif

@@ -28,13 +28,17 @@
 #include <unistd.h>
 #endif
 
+#include "libavutil/attributes_internal.h"
 #include "libavutil/avassert.h"
+#include "libavutil/common.h"
+#include "libavutil/macros.h"
 #include "libavutil/mathematics.h"
 #include "libavutil/avstring.h"
 #include "libavutil/bprint.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
+#include "libavutil/parseutils.h"
 #include "libavutil/log.h"
 #include "libavutil/random_seed.h"
 #include "libavutil/time.h"
@@ -44,14 +48,13 @@
 
 #include "avformat.h"
 #include "avio_internal.h"
-#include "avc.h"
 #if CONFIG_HTTP_PROTOCOL
 #include "http.h"
 #endif
 #include "hlsplaylist.h"
 #include "internal.h"
-#include "nal.h"
 #include "mux.h"
+#include "movenc.h"
 #include "os_support.h"
 #include "url.h"
 
@@ -75,21 +78,21 @@ typedef enum {
 #define POSTFIX_PATTERN "_%d"
 
 typedef struct HLSSegment {
-    char filename[MAX_URL_SIZE];
-    char sub_filename[MAX_URL_SIZE];
+    const char *filename;
+    const char *sub_filename;
     double duration; /* in seconds */
     int discont;
     int64_t pos;
     int64_t size;
-    int64_t keyframe_pos;
-    int64_t keyframe_size;
     unsigned var_stream_idx;
 
-    char key_uri[LINE_BUFFER_SIZE + 1];
+    const char *key_uri;
     char iv_string[KEYSIZE*2 + 1];
 
     struct HLSSegment *next;
     double discont_program_date_time;
+
+    char buf[]; /* for filename, sub_filename and key_uri */
 } HLSSegment;
 
 typedef enum HLSFlags {
@@ -126,6 +129,7 @@ typedef struct VariantStream {
     AVIOContext *out_single_file;
     int packets_written;
     int init_range_length;
+    int64_t fmp4_moov_end;
     uint8_t *temp_buffer;
     uint8_t *init_buffer;
 
@@ -137,17 +141,23 @@ typedef struct VariantStream {
     int new_start;
     int start_pts_from_audio;
     double dpp;           // duration per packet
+    MOVFragmentBounds fmp4_audio_bounds;
+    int fmp4_audio_only;
+    long fmp4_start_samples;
+    int64_t fmp4_start_pts;
+    int64_t fmp4_end_pts;
     int64_t start_pts;
     int64_t end_pts;
     int64_t video_lastpos;
-    int64_t video_keyframe_pos;
-    int64_t video_keyframe_size;
     double duration;      // last segment duration computed so far, in seconds
     int64_t start_pos;    // last segment starting position
     int64_t size;         // last segment size
     int nb_entries;
     int discontinuity_set;
     int discontinuity;
+    int64_t discontinuity_sequence;
+    int discontinuity_sequence_set;
+    int discont_start_in_playlist;
     int reference_stream_index;
 
     int64_t total_size;
@@ -351,125 +361,20 @@ static void set_http_options(AVFormatContext *s, AVDictionary **options, HLSCont
 static void write_codec_attr(AVStream *st, VariantStream *vs)
 {
     int codec_strlen = strlen(vs->codec_attr);
-    char attr[32];
+    char attr[64];
+    AVBPrint buffer;
 
     if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE)
         return;
     if (vs->attr_status == CODEC_ATTRIBUTE_WILL_NOT_BE_WRITTEN)
         return;
 
-    if (st->codecpar->codec_id == AV_CODEC_ID_H264) {
-        uint8_t *data = st->codecpar->extradata;
-        if (data) {
-            const uint8_t *p;
-
-            if (AV_RB32(data) == 0x01 && (data[4] & 0x1F) == 7)
-                p = &data[5];
-            else if (AV_RB24(data) == 0x01 && (data[3] & 0x1F) == 7)
-                p = &data[4];
-            else if (data[0] == 0x01)  /* avcC */
-                p = &data[1];
-            else
-                goto fail;
-            snprintf(attr, sizeof(attr),
-                     "avc1.%02x%02x%02x", p[0], p[1], p[2]);
-        } else {
-            goto fail;
-        }
-    } else if (st->codecpar->codec_id == AV_CODEC_ID_HEVC) {
-        uint8_t *data = st->codecpar->extradata;
-        int profile = AV_PROFILE_UNKNOWN;
-        uint32_t profile_compatibility = AV_PROFILE_UNKNOWN;
-        char tier = 0;
-        int level = AV_LEVEL_UNKNOWN;
-        char constraints[8] = "";
-
-        if (st->codecpar->profile != AV_PROFILE_UNKNOWN)
-            profile = st->codecpar->profile;
-        if (st->codecpar->level != AV_LEVEL_UNKNOWN)
-            level = st->codecpar->level;
-
-        /* check the boundary of data which from current position is small than extradata_size */
-        while (data && (data - st->codecpar->extradata + 19) < st->codecpar->extradata_size) {
-            /* get HEVC SPS NAL and seek to profile_tier_level */
-            if (!(data[0] | data[1] | data[2]) && data[3] == 1 && ((data[4] & 0x7E) == 0x42)) {
-                uint8_t *rbsp_buf;
-                int remain_size = 0;
-                int rbsp_size = 0;
-                uint32_t profile_compatibility_flags = 0;
-                uint8_t high_nibble = 0;
-                /* skip start code + nalu header */
-                data += 6;
-                /* process by reference General NAL unit syntax */
-                remain_size = st->codecpar->extradata_size - (data - st->codecpar->extradata);
-                rbsp_buf = ff_nal_unit_extract_rbsp(data, remain_size, &rbsp_size, 0);
-                if (!rbsp_buf)
-                    return;
-                if (rbsp_size < 13) {
-                    av_freep(&rbsp_buf);
-                    break;
-                }
-                /* skip sps_video_parameter_set_id   u(4),
-                 *      sps_max_sub_layers_minus1    u(3),
-                 *  and sps_temporal_id_nesting_flag u(1)
-                 *
-                 * TIER represents the general_tier_flag, with 'L' indicating the flag is 0,
-                 * and 'H' indicating the flag is 1
-                 */
-                tier = (rbsp_buf[1] & 0x20) == 0 ? 'L' : 'H';
-                profile = rbsp_buf[1] & 0x1f;
-                /* PROFILE_COMPATIBILITY is general_profile_compatibility_flags, but in reverse bit order,
-                 * in a hexadecimal representation (leading zeroes may be omitted).
-                 */
-                profile_compatibility_flags = AV_RB32(rbsp_buf + 2);
-                /* revise these bits to get the profile compatibility value */
-                profile_compatibility_flags = ((profile_compatibility_flags & 0x55555555U) << 1) | ((profile_compatibility_flags >> 1) & 0x55555555U);
-                profile_compatibility_flags = ((profile_compatibility_flags & 0x33333333U) << 2) | ((profile_compatibility_flags >> 2) & 0x33333333U);
-                profile_compatibility_flags = ((profile_compatibility_flags & 0x0F0F0F0FU) << 4) | ((profile_compatibility_flags >> 4) & 0x0F0F0F0FU);
-                profile_compatibility_flags = ((profile_compatibility_flags & 0x00FF00FFU) << 8) | ((profile_compatibility_flags >> 8) & 0x00FF00FFU);
-                profile_compatibility = (profile_compatibility_flags << 16) | (profile_compatibility_flags >> 16);
-                /* skip 8 + 8 + 32
-                 * CONSTRAINTS is a hexadecimal representation of the general_constraint_indicator_flags.
-                 * each byte is separated by a '.', and trailing zero bytes may be omitted.
-                 * drop the trailing zero bytes refer to ISO/IEC14496-15.
-                 */
-                high_nibble = rbsp_buf[7] >> 4;
-                snprintf(constraints, sizeof(constraints),
-                         high_nibble ? "%02x.%x" : "%02x",
-                         rbsp_buf[6], high_nibble);
-                /* skip 8 + 8 + 32 + 4 + 43 + 1 bit */
-                level = rbsp_buf[12];
-                av_freep(&rbsp_buf);
-                break;
-            }
-            data++;
-        }
-        if (st->codecpar->codec_tag == MKTAG('h','v','c','1') &&
-            profile != AV_PROFILE_UNKNOWN &&
-            profile_compatibility != AV_PROFILE_UNKNOWN &&
-            tier != 0 &&
-            level != AV_LEVEL_UNKNOWN &&
-            constraints[0] != '\0') {
-            snprintf(attr, sizeof(attr), "%s.%d.%x.%c%d.%s", av_fourcc2str(st->codecpar->codec_tag), profile, profile_compatibility, tier, level, constraints);
-        } else
-            goto fail;
-    } else if (st->codecpar->codec_id == AV_CODEC_ID_MP2) {
-        snprintf(attr, sizeof(attr), "mp4a.40.33");
-    } else if (st->codecpar->codec_id == AV_CODEC_ID_MP3) {
-        snprintf(attr, sizeof(attr), "mp4a.40.34");
-    } else if (st->codecpar->codec_id == AV_CODEC_ID_AAC) {
-        if (st->codecpar->profile != AV_PROFILE_UNKNOWN)
-            snprintf(attr, sizeof(attr), "mp4a.40.%d", st->codecpar->profile+1);
-        else
-            // This is for backward compatibility with the previous implementation.
-            snprintf(attr, sizeof(attr), "mp4a.40.2");
-    } else if (st->codecpar->codec_id == AV_CODEC_ID_AC3) {
-        snprintf(attr, sizeof(attr), "ac-3");
-    } else if (st->codecpar->codec_id == AV_CODEC_ID_EAC3) {
-        snprintf(attr, sizeof(attr), "ec-3");
-    } else {
+    av_bprint_init_for_buffer(&buffer, attr, sizeof(attr));
+    if (ff_make_codec_str(vs->avf, st->codecpar, &st->avg_frame_rate,
+                          &buffer) < 0 ||
+        !av_bprint_is_complete(&buffer))
         goto fail;
-    }
+
     // Don't write the same attribute multiple times
     if (!av_stristr(vs->codec_attr, attr)) {
         snprintf(vs->codec_attr + codec_strlen,
@@ -582,7 +487,7 @@ static void write_styp(AVIOContext *pb)
     ffio_wfourcc(pb, "msix");
 }
 
-static int flush_dynbuf(VariantStream *vs, int *range_length)
+static int flush_dynbuf(VariantStream *vs, int *range_length, int final)
 {
     AVFormatContext *ctx = vs->avf;
 
@@ -590,8 +495,11 @@ static int flush_dynbuf(VariantStream *vs, int *range_length)
         return AVERROR(EINVAL);
     }
 
-    // flush
-    av_write_frame(ctx, NULL);
+    if (!final) {
+        int ret = av_write_frame(ctx, NULL);
+        if (ret < 0)
+            return ret;
+    }
 
     // write out to file
     *range_length = avio_close_dyn_buf(ctx->pb, &vs->temp_buffer);
@@ -600,13 +508,59 @@ static int flush_dynbuf(VariantStream *vs, int *range_length)
     avio_flush(vs->out);
 
     // re-open buffer
-    return avio_open_dyn_buf(&ctx->pb);
+    return final ? 0 : avio_open_dyn_buf(&ctx->pb);
 }
 
 static void reflush_dynbuf(VariantStream *vs, int *range_length)
 {
     // re-open buffer
     avio_write(vs->out, vs->temp_buffer, *range_length);
+}
+
+static int hls_write_init_file(AVFormatContext *s, VariantStream *vs)
+{
+    HLSContext *hls = s->priv_data;
+    AVFormatContext *oc = vs->avf;
+    int64_t init_size = vs->fmp4_moov_end;
+    AVIOContext *media_pb;
+    uint8_t *buffer, *init_buffer = NULL;
+    int buffer_size, ret;
+
+    buffer_size = avio_get_dyn_buf(oc->pb, &buffer);
+    if (oc->pb->error < 0)
+        return oc->pb->error;
+    if (init_size <= 0 || init_size > buffer_size)
+        return AVERROR_INVALIDDATA;
+
+    /* Automatic fragment cuts may have already written media after moov.
+     * Preserve the original buffer until all split allocations succeed. */
+    if ((ret = avio_open_dyn_buf(&media_pb)) < 0)
+        return ret;
+    avio_write(media_pb, buffer + init_size, buffer_size - init_size);
+    avio_flush(media_pb);
+    if (media_pb->error < 0) {
+        ret = media_pb->error;
+        goto fail;
+    }
+    if (hls->resend_init_file) {
+        init_buffer = av_memdup(buffer, init_size);
+        if (!init_buffer) {
+            ret = AVERROR(ENOMEM);
+            goto fail;
+        }
+    }
+
+    avio_write(vs->out, buffer, init_size);
+    ffio_free_dyn_buf(&oc->pb);
+    oc->pb = media_pb;
+    vs->init_buffer = init_buffer;
+    vs->init_range_length = init_size;
+    vs->start_pos = init_size;
+    return 0;
+
+fail:
+    ffio_free_dyn_buf(&media_pb);
+    return ret;
 }
 
 static int hls_delete_file(HLSContext *hls, AVFormatContext *avf,
@@ -774,6 +728,9 @@ static int do_encrypt(AVFormatContext *s, VariantStream *vs)
 
         if (!hls->iv) {
             AV_WB64(iv + 8, vs->sequence);
+        } else if (strlen(hls->iv) < sizeof(iv)) {
+            av_log(hls, AV_LOG_ERROR, "hls_enc_iv is shorter than %zu bytes\n", sizeof(iv));
+            return AVERROR(EINVAL);
         } else {
             memcpy(iv, hls->iv, sizeof(iv));
         }
@@ -798,6 +755,9 @@ static int do_encrypt(AVFormatContext *s, VariantStream *vs)
                 av_log(s, AV_LOG_ERROR, "Cannot generate a strong random key\n");
                 return ret;
             }
+        } else if (strlen(hls->key) < sizeof(key)) {
+            av_log(hls, AV_LOG_ERROR, "hls_enc_key is shorter than %zu bytes\n", sizeof(key));
+            return AVERROR(EINVAL);
         } else {
             memcpy(key, hls->key, sizeof(key));
         }
@@ -810,7 +770,7 @@ static int do_encrypt(AVFormatContext *s, VariantStream *vs)
             return ret;
         avio_seek(pb, 0, SEEK_CUR);
         avio_write(pb, key, KEYSIZE);
-        avio_close(pb);
+        ff_format_io_close(s, &pb);
     }
     return 0;
 }
@@ -900,6 +860,7 @@ static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
     oc->io_open                  = s->io_open;
     oc->io_close2                = s->io_close2;
     oc->strict_std_compliance    = s->strict_std_compliance;
+    oc->flags                    = s->flags;
     av_dict_copy(&oc->metadata, s->metadata, 0);
 
     if (vs->vtt_oformat) {
@@ -907,6 +868,7 @@ static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
         if (ret < 0)
             return ret;
         vtt_oc          = vs->vtt_avf;
+        vtt_oc->flags   = s->flags;
         av_dict_copy(&vtt_oc->metadata, s->metadata, 0);
     }
 
@@ -935,6 +897,14 @@ static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
         st->time_base = vs->streams[i]->time_base;
         av_dict_copy(&st->metadata, vs->streams[i]->metadata, 0);
         st->id = vs->streams[i]->id;
+    }
+
+    for (i = 0; i < s->nb_programs; i++) {
+        ret = av_program_copy(oc, (const AVFormatContext *)s, s->programs[i]->id, 0);
+        if (ret < 0) {
+            av_log(s, AV_LOG_ERROR, "unable to transfer program %d to child muxer\n", s->programs[i]->id);
+            return ret;
+        }
     }
 
     vs->start_pos = 0;
@@ -971,7 +941,7 @@ static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
     av_dict_copy(&options, hls->format_options, 0);
     if (hls->segment_type == SEGMENT_TYPE_FMP4) {
         av_dict_set(&options, "fflags", "-autobsf", 0);
-        av_dict_set(&options, "movflags", "+frag_custom+dash+delay_moov", AV_DICT_APPEND);
+        av_dict_set(&options, "movflags", "+frag_custom+dash+delay_moov+skip_trailer", AV_DICT_APPEND);
     } else {
         /* We only require one PAT/PMT per segment. */
         char period[21];
@@ -988,6 +958,23 @@ static int hls_mux_init(AVFormatContext *s, VariantStream *vs)
         av_log(s, AV_LOG_ERROR, "Some of the provided format options are not recognized\n");
         return AVERROR(EINVAL);
     }
+    if (hls->segment_type == SEGMENT_TYPE_FMP4) {
+        MOVMuxContext *mov = oc->priv_data;
+
+        mov->moov_end = &vs->fmp4_moov_end;
+
+        /* The child's buffer does not represent the whole output once HLS
+         * has published its initialization section or a media segment. */
+        if (mov->flags & FF_MOV_FLAG_GLOBAL_SIDX) {
+            av_log(s, AV_LOG_WARNING, "Ignoring global_sidx for HLS; no sidx boxes will be written\n");
+            mov->flags &= ~FF_MOV_FLAG_GLOBAL_SIDX;
+            mov->flags |= FF_MOV_FLAG_SKIP_SIDX;
+        }
+        if (mov->flags & FF_MOV_FLAG_HYBRID_FRAGMENTED) {
+            av_log(s, AV_LOG_WARNING, "Ignoring hybrid_fragmented for HLS\n");
+            mov->flags &= ~FF_MOV_FLAG_HYBRID_FRAGMENTED;
+        }
+    }
     avio_flush(oc->pb);
     return 0;
 }
@@ -1003,7 +990,7 @@ static HLSSegment *find_segment_by_filename(HLSSegment *segment, const char *fil
 }
 
 static int sls_flags_filename_process(struct AVFormatContext *s, HLSContext *hls,
-                                      VariantStream *vs, HLSSegment *en,
+                                      VariantStream *vs,
                                       double duration, int64_t pos, int64_t size)
 {
     if ((hls->flags & (HLS_SECOND_LEVEL_SEGMENT_SIZE | HLS_SECOND_LEVEL_SEGMENT_DURATION)) &&
@@ -1135,18 +1122,35 @@ static int sls_flag_use_localtime_filename(AVFormatContext *oc, HLSContext *c, V
     return 0;
 }
 
+static void hls_increment_discontinuity_sequence(VariantStream *vs)
+{
+    if (vs->discontinuity_sequence < INT64_MAX)
+        vs->discontinuity_sequence++;
+}
+
+static void hls_update_discontinuity_sequence(VariantStream *vs,
+                                              const HLSSegment *segment)
+{
+    if (vs->discont_start_in_playlist) {
+        hls_increment_discontinuity_sequence(vs);
+        vs->discont_start_in_playlist = 0;
+    }
+
+    if (segment && segment->discont)
+        hls_increment_discontinuity_sequence(vs);
+}
+
 /* Create a new segment and append it to the segment list */
 static int hls_append_segment(struct AVFormatContext *s, HLSContext *hls,
                               VariantStream *vs, double duration, int64_t pos,
                               int64_t size)
 {
-    HLSSegment *en = av_malloc(sizeof(*en));
+    HLSSegment en0 = {0};
+    HLSSegment *en = &en0;
     const char  *filename;
     int byterange_mode = (hls->flags & HLS_SINGLE_FILE) || (hls->max_seg_size > 0);
     int ret;
-
-    if (!en)
-        return AVERROR(ENOMEM);
+    AVBPrint bp;
 
     vs->total_size += size;
     vs->total_duration += duration;
@@ -1161,36 +1165,27 @@ static int hls_append_segment(struct AVFormatContext *s, HLSContext *hls,
         vs->avg_bitrate = (int)(8 * vs->total_size / vs->total_duration);
 
     en->var_stream_idx = vs->var_stream_idx;
-    ret = sls_flags_filename_process(s, hls, vs, en, duration, pos, size);
-    if (ret < 0) {
-        av_freep(&en);
+    ret = sls_flags_filename_process(s, hls, vs, duration, pos, size);
+    if (ret < 0)
         return ret;
-    }
 
     filename = av_basename(vs->avf->url);
 
     if (hls->use_localtime_mkdir) {
         filename = vs->avf->url;
     }
-    if ((find_segment_by_filename(vs->segments, filename) || find_segment_by_filename(vs->old_segments, filename))
+    if (vs->nb_entries <= 5000 && (find_segment_by_filename(vs->segments, filename) || find_segment_by_filename(vs->old_segments, filename))
         && !byterange_mode) {
         av_log(hls, AV_LOG_WARNING, "Duplicated segment filename detected: %s\n", filename);
     }
-    av_strlcpy(en->filename, filename, sizeof(en->filename));
 
-    if (vs->has_subtitle)
-        av_strlcpy(en->sub_filename, av_basename(vs->vtt_avf->url), sizeof(en->sub_filename));
-    else
-        en->sub_filename[0] = '\0';
+    av_bprint_init(&bp, 0, AV_BPRINT_SIZE_UNLIMITED);
+    av_bprintf(&bp, "%s%c", filename, 0);
+    av_bprintf(&bp, "%s%c", vs->has_subtitle ? av_basename(vs->vtt_avf->url) : "", 0);
 
     en->duration = duration;
     en->pos      = pos;
     en->size     = size;
-    en->keyframe_pos      = vs->video_keyframe_pos;
-    en->keyframe_size     = vs->video_keyframe_size;
-    en->next     = NULL;
-    en->discont  = 0;
-    en->discont_program_date_time = 0;
 
     if (vs->discontinuity) {
         en->discont = 1;
@@ -1198,9 +1193,20 @@ static int hls_append_segment(struct AVFormatContext *s, HLSContext *hls,
     }
 
     if (hls->key_info_file || hls->encrypt) {
-        av_strlcpy(en->key_uri, vs->key_uri, sizeof(en->key_uri));
+        av_bprintf(&bp, "%s%c", vs->key_uri, 0);
         av_strlcpy(en->iv_string, vs->iv_string, sizeof(en->iv_string));
+    } else {
+        av_bprint_chars(&bp, 0, 1);
     }
+
+    en = ff_bprint_finalize_as_fam(&bp, &en0, offsetof(HLSSegment, buf));
+    if (!en)
+        return AVERROR(ENOMEM);
+#define NEXT(s) ((s) + strlen(s) + 1)
+    en->filename = en->buf;
+    en->sub_filename = NEXT(en->filename);
+    en->key_uri = NEXT(en->sub_filename);
+#undef NEXT
 
     if (!vs->segments)
         vs->segments = en;
@@ -1217,6 +1223,7 @@ static int hls_append_segment(struct AVFormatContext *s, HLSContext *hls,
         en = vs->segments;
         if (!en->next->discont_program_date_time && !en->discont_program_date_time)
             vs->initial_prog_date_time += en->duration;
+        hls_update_discontinuity_sequence(vs, en);
         vs->segments = en->next;
         if (en && hls->flags & HLS_DELETE_SEGMENTS &&
                 !(hls->flags & HLS_SINGLE_FILE)) {
@@ -1237,20 +1244,31 @@ static int hls_append_segment(struct AVFormatContext *s, HLSContext *hls,
     return 0;
 }
 
-static int extract_segment_number(const char *filename) {
+static int extract_segment_number(const char *filename)
+{
     const char *dot = strrchr(filename, '.');
-    const char *num_start = dot - 1;
+    const char *num_start;
+    char *end;
+    long value;
 
-    while (num_start > filename && *num_start >= '0' && *num_start <= '9') {
+    if (!dot)
+        return -1;
+    if (dot == filename)
+        return -1;
+
+    num_start = dot;
+    while (num_start > filename &&
+           num_start[-1] >= '0' && num_start[-1] <= '9')
         num_start--;
-    }
-
-    num_start++;
-
     if (num_start == dot)
         return -1;
 
-    return atoi(num_start);
+    errno = 0;
+    value = strtol(num_start, &end, 10);
+    if (errno == ERANGE || end != dot || value > INT_MAX)
+        return -1;
+
+    return (int)value;
 }
 
 static int parse_playlist(AVFormatContext *s, const char *url, VariantStream *vs)
@@ -1264,9 +1282,7 @@ static int parse_playlist(AVFormatContext *s, const char *url, VariantStream *vs
     const char *end;
     double discont_program_date_time = 0;
 
-    if ((ret = ffio_open_whitelist(&in, url, AVIO_FLAG_READ,
-                                   &s->interrupt_callback, NULL,
-                                   s->protocol_whitelist, s->protocol_blacklist)) < 0)
+    if ((ret = s->io_open(s, &in, url, AVIO_FLAG_READ, NULL)) < 0)
         return ret;
 
     ff_get_chomp_line(in, line, sizeof(line));
@@ -1289,6 +1305,19 @@ static int parse_playlist(AVFormatContext *s, const char *url, VariantStream *vs
               av_log(hls, AV_LOG_DEBUG, "Found playlist sequence number: %"PRId64"\n", tmp_sequence);
               vs->sequence = tmp_sequence;
             }
+        } else if (av_strstart(line, "#EXT-X-DISCONTINUITY-SEQUENCE:", &ptr)) {
+            int64_t tmp_sequence = strtoll(ptr, NULL, 10);
+            if (tmp_sequence < 0) {
+                av_log(hls, AV_LOG_WARNING,
+                       "Found playlist discontinuity sequence number was negative: %"PRId64", omitting\n",
+                       tmp_sequence);
+            } else {
+                av_log(hls, AV_LOG_DEBUG,
+                       "Found playlist discontinuity sequence number: %"PRId64"\n",
+                       tmp_sequence);
+                vs->discontinuity_sequence = tmp_sequence;
+                vs->discontinuity_sequence_set = 1;
+            }
         } else if (av_strstart(line, "#EXT-X-DISCONTINUITY", &ptr)) {
             is_segment = 1;
             vs->discontinuity = 1;
@@ -1299,11 +1328,13 @@ static int parse_playlist(AVFormatContext *s, const char *url, VariantStream *vs
             ptr = av_stristr(line, "URI=\"");
             if (ptr) {
                 ptr += strlen("URI=\"");
-                end = av_stristr(ptr, ",");
+                end = strchr(ptr, '"');
                 if (end) {
-                    av_strlcpy(vs->key_uri, ptr, end - ptr);
+                    av_strlcpy(vs->key_uri, ptr,
+                               FFMIN(end - ptr + 1, sizeof(vs->key_uri)));
                 } else {
-                    av_strlcpy(vs->key_uri, ptr, sizeof(vs->key_uri));
+                    ret = AVERROR_INVALIDDATA;
+                    goto fail;
                 }
             }
 
@@ -1312,29 +1343,32 @@ static int parse_playlist(AVFormatContext *s, const char *url, VariantStream *vs
                 ptr += strlen("IV=0x");
                 end = av_stristr(ptr, ",");
                 if (end) {
-                    av_strlcpy(vs->iv_string, ptr, end - ptr);
+                    av_strlcpy(vs->iv_string, ptr, FFMIN(end - ptr + 1, sizeof(vs->iv_string)));
                 } else {
                     av_strlcpy(vs->iv_string, ptr, sizeof(vs->iv_string));
                 }
             }
         } else if (av_strstart(line, "#EXT-X-PROGRAM-DATE-TIME:", &ptr)) {
-            struct tm program_date_time;
-            int y,M,d,h,m,s;
-            double ms;
-            if (sscanf(ptr, "%d-%d-%dT%d:%d:%d.%lf", &y, &M, &d, &h, &m, &s, &ms) != 7) {
+            struct tm program_date_time = { 0 };
+            double ms = 0;
+            char *q = av_small_strptime(ptr, "%Y-%m-%dT%H:%M:%S", &program_date_time);
+
+            if (!q) {
                 ret = AVERROR_INVALIDDATA;
                 goto fail;
             }
-
-            program_date_time.tm_year = y - 1900;
-            program_date_time.tm_mon = M - 1;
-            program_date_time.tm_mday = d;
-            program_date_time.tm_hour = h;
-            program_date_time.tm_min = m;
-            program_date_time.tm_sec = s;
+            if (*q == '.')
+                ms = atof(q + 1);
             program_date_time.tm_isdst = -1;
 
-            discont_program_date_time = mktime(&program_date_time);
+            errno = 0;
+            time_t t = mktime(&program_date_time);
+            if (t == (time_t)-1 && errno == EOVERFLOW) {
+                ret = AVERROR_INVALIDDATA;
+                goto fail;
+            }
+            discont_program_date_time = t;
+
             discont_program_date_time += (double)(ms / 1000);
         } else if (av_strstart(line, "#", NULL)) {
             continue;
@@ -1350,13 +1384,13 @@ static int parse_playlist(AVFormatContext *s, const char *url, VariantStream *vs
                 if (vs->has_subtitle) {
                     int vtt_index = extract_segment_number(line);
                     const char *vtt_basename = av_basename(vs->vtt_basename);
-                    int len = strlen(vtt_basename) + 11;
-                    char *vtt_file = av_mallocz(len);
-                    if (!vtt_file) {
+                    char *vtt_file = NULL;
+                    ret = replace_int_data_in_filename(&vtt_file, vtt_basename, 'd', vtt_index);
+                    if (ret < 0 || !vtt_file) {
                         ret = AVERROR(ENOMEM);
                         goto fail;
                     }
-                    snprintf(vtt_file, len, vtt_basename, vtt_index);
+
                     ff_format_set_url(vs->vtt_avf, vtt_file);
                 }
 
@@ -1376,7 +1410,7 @@ static int parse_playlist(AVFormatContext *s, const char *url, VariantStream *vs
     }
 
 fail:
-    avio_close(in);
+    ff_format_io_close(s, &in);
     return ret;
 }
 
@@ -1568,6 +1602,7 @@ static int create_master_playlist(AVFormatContext *s,
             avg_bandwidth = vs->avg_bitrate;
         } else {
             bandwidth = 0;
+            avg_bandwidth = 0;
             if (vid_st)
                 bandwidth += get_stream_bit_rate(vid_st);
             if (aud_st)
@@ -1635,12 +1670,14 @@ static int hls_window(AVFormatContext *s, int last, VariantStream *vs)
     int is_file_proto = proto && !strcmp(proto, "file");
     int use_temp_file = is_file_proto && ((hls->flags & HLS_TEMP_FILE) || !(hls->pl_type == PLAYLIST_TYPE_VOD));
     static unsigned warned_non_file;
-    char *key_uri = NULL;
+    const char *key_uri = NULL;
     char *iv_string = NULL;
     AVDictionary *options = NULL;
     double prog_date_time = vs->initial_prog_date_time;
     double *prog_date_time_p = (hls->flags & HLS_PROGRAM_DATE_TIME) ? &prog_date_time : NULL;
     int byterange_mode = (hls->flags & HLS_SINGLE_FILE) || (hls->max_seg_size > 0);
+    int write_discontinuity_sequence = (hls->flags & HLS_APPEND_LIST) || (hls->flags & HLS_DISCONT_START) || vs->discontinuity_sequence_set;
+    int discont_start_written = 0;
 
     hls->version = 2;
     if (!(hls->flags & HLS_ROUND_DURATIONS)) {
@@ -1684,9 +1721,16 @@ static int hls_window(AVFormatContext *s, int last, VariantStream *vs)
     ff_hls_write_playlist_header(byterange_mode ? hls->m3u8_out : vs->out, hls->version, hls->allowcache,
                                  target_duration, sequence, hls->pl_type, hls->flags & HLS_I_FRAMES_ONLY);
 
+    if (write_discontinuity_sequence) {
+        ff_hls_write_discontinuity_sequence(byterange_mode ? hls->m3u8_out : vs->out, vs->discontinuity_sequence);
+    }
+
     if ((hls->flags & HLS_DISCONT_START) && sequence==hls->start_sequence && vs->discontinuity_set==0) {
         avio_printf(byterange_mode ? hls->m3u8_out : vs->out, "#EXT-X-DISCONTINUITY\n");
         vs->discontinuity_set = 1;
+        vs->discont_start_in_playlist = 1;
+
+        discont_start_written = 1;
     }
     if (vs->has_video && (hls->flags & HLS_INDEPENDENT_SEGMENTS)) {
         avio_printf(byterange_mode ? hls->m3u8_out : vs->out, "#EXT-X-INDEPENDENT-SEGMENTS\n");
@@ -1712,7 +1756,7 @@ static int hls_window(AVFormatContext *s, int last, VariantStream *vs)
                                       en->size, en->pos, hls->baseurl,
                                       en->filename,
                                       en->discont_program_date_time ? &en->discont_program_date_time : prog_date_time_p,
-                                      en->keyframe_size, en->keyframe_pos, hls->flags & HLS_I_FRAMES_ONLY);
+                                      hls->flags & HLS_I_FRAMES_ONLY);
         if (en->discont_program_date_time)
             en->discont_program_date_time -= en->duration;
         if (ret < 0) {
@@ -1733,10 +1777,21 @@ static int hls_window(AVFormatContext *s, int last, VariantStream *vs)
         }
         ff_hls_write_playlist_header(hls->sub_m3u8_out, hls->version, hls->allowcache,
                                      target_duration, sequence, PLAYLIST_TYPE_NONE, 0);
+
+        if (write_discontinuity_sequence) {
+            ff_hls_write_discontinuity_sequence(hls->sub_m3u8_out,
+                                                vs->discontinuity_sequence);
+        }
+
+        // To sync discontinuity sequence between main and sub playlists
+        if (write_discontinuity_sequence && discont_start_written) {
+            avio_printf(hls->sub_m3u8_out, "#EXT-X-DISCONTINUITY\n");
+        }
+
         for (en = vs->segments; en; en = en->next) {
             ret = ff_hls_write_file_entry(hls->sub_m3u8_out, en->discont, byterange_mode,
                                           en->duration, 0, en->size, en->pos,
-                                          hls->baseurl, en->sub_filename, NULL, 0, 0, 0);
+                                          hls->baseurl, en->sub_filename, NULL, 0);
             if (ret < 0) {
                 av_log(s, AV_LOG_WARNING, "ff_hls_write_file_entry get error\n");
             }
@@ -2069,6 +2124,60 @@ fail:
     av_freep(&orig_buf_dup);
     av_freep(&mod_buf_dup);
     return ret;
+}
+
+static int hls_append_segment_pattern(const char *url, const char *pattern,
+                                      char **filename)
+{
+    URLComponents uc;
+    const char *name = url;
+    const char *proto;
+    const char *extension = NULL;
+    const char *path_end;
+    const char *path;
+    const char *p;
+    int add_slash = 0;
+    int is_file;
+    int ret;
+
+    /* Classify the underlying protocol before applying URL syntax. */
+    while (av_strstart(name, "crypto:", &name) ||
+           av_strstart(name, "crypto+", &name))
+        ;
+    proto = avio_find_protocol_name(name);
+    is_file = (proto && !strcmp(proto, "file")) || is_dos_path(name) ||
+              av_strstart(name, "file:", NULL);
+    if (!is_file) {
+        ret = ff_url_decompose(&uc, name, NULL);
+        if (ret < 0)
+            return ret;
+        is_file = !URL_COMPONENT_HAVE(uc, scheme);
+    }
+
+    path_end = url + strlen(url);
+    if (is_file) {
+        /* Preserve file naming, including literal '?' and '#' characters. */
+        extension = strrchr(url, '.');
+    } else {
+        path = uc.path;
+        path_end = uc.url_component_end_path;
+        add_slash = path == path_end && URL_COMPONENT_HAVE(uc, authority);
+        for (p = path_end; p > path; p--)
+            if (p[-1] == '/' || (HAVE_DOS_PATHS && p[-1] == '\\'))
+                break;
+        path = p;
+
+        for (p = path; p < path_end; p++)
+            if (*p == '.')
+                extension = p;
+    }
+
+    if (!extension)
+        extension = path_end;
+
+    *filename = av_asprintf("%.*s%s%s%s", (int)(extension - url), url,
+                            add_slash ? "/" : "", pattern, path_end);
+    return *filename ? 0 : AVERROR(ENOMEM);
 }
 
 static int get_nth_codec_stream_index(AVFormatContext *s,
@@ -2405,6 +2514,11 @@ static int hls_write_header(AVFormatContext *s)
         ret = avformat_write_header(vs->avf, NULL);
         if (ret < 0)
             return ret;
+        vs->fmp4_audio_only = hls->segment_type == SEGMENT_TYPE_FMP4 &&
+                              vs->avf->nb_streams == 1 &&
+                              vs->avf->streams[0]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+        if (vs->fmp4_audio_only)
+            ff_mov_set_audio_fragment_bounds(vs->avf, 0, &vs->fmp4_audio_bounds);
         //av_assert0(s->nb_streams == hls->avf->nb_streams);
         for (j = 0; j < vs->nb_streams; j++) {
             AVStream *inner_st;
@@ -2431,8 +2545,9 @@ static int hls_write_header(AVFormatContext *s)
             }
             avpriv_set_pts_info(outer_st, inner_st->pts_wrap_bits, inner_st->time_base.num, inner_st->time_base.den);
             if (outer_st->codecpar->codec_id == AV_CODEC_ID_HEVC &&
-                outer_st->codecpar->codec_tag != MKTAG('h','v','c','1')) {
-                av_log(s, AV_LOG_WARNING, "Stream HEVC is not hvc1, you should use tag:v hvc1 to set it.\n");
+                outer_st->codecpar->codec_tag != MKTAG('h','v','c','1') &&
+                outer_st->codecpar->codec_tag != MKTAG('h','e','v','1')) {
+                av_log(s, AV_LOG_WARNING, "Stream HEVC is not hvc1 or hev1, you should use tag:v hvc1 to set it.\n");
             }
             write_codec_attr(outer_st, vs);
 
@@ -2501,6 +2616,35 @@ static int64_t append_single_file(AVFormatContext *s, VariantStream *vs)
 
     return ret;
 }
+
+static double fmp4_audio_duration(VariantStream *vs,
+                                  double duration, int64_t cut_pts, int last)
+{
+    if (vs->fmp4_audio_only) {
+        int64_t start, end, next_start = AV_NOPTS_VALUE;
+
+        start = vs->fmp4_audio_bounds.start;
+        end = vs->fmp4_audio_bounds.end;
+        vs->fmp4_audio_bounds.start = INT64_MAX;
+        vs->fmp4_audio_bounds.end = INT64_MIN;
+        /* Reuse the preceding cut if an earlier presentation timestamp
+         * within this segment would count part of that interval twice.
+         * At EOF use the end of the stored media as the final boundary. */
+        if (end > start) {
+            vs->fmp4_end_pts = FFMAX(vs->fmp4_end_pts, end);
+            if (last)
+                end = vs->fmp4_end_pts;
+            if (vs->fmp4_start_pts > start && vs->fmp4_start_pts < end)
+                start = vs->fmp4_start_pts;
+            if (cut_pts > start)
+                end = next_start = cut_pts;
+            duration = av_sat_sub64(end, start) * av_q2d(vs->avf->streams[0]->time_base);
+        }
+        vs->fmp4_start_pts = next_start;
+    }
+    return duration;
+}
+
 static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
 {
     HLSContext *hls = s->priv_data;
@@ -2544,6 +2688,11 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
         return AVERROR(ENOMEM);
     }
 
+    /* Empty packets can update the MP4 configuration without adding media. */
+    if (hls->segment_type == SEGMENT_TYPE_FMP4 &&
+        st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && !pkt->size)
+        goto write_packet;
+
     end_pts = hls->recording_time * vs->number;
 
     if (vs->sequence - vs->nb_entries > hls->start_sequence && hls->init_time > 0) {
@@ -2555,13 +2704,16 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
     }
 
     if (vs->start_pts == AV_NOPTS_VALUE) {
-        vs->start_pts = pkt->pts;
+        vs->start_pts = av_rescale_q(pkt->pts, st->time_base, AV_TIME_BASE_Q);
         if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)
             vs->start_pts_from_audio = 1;
     }
-    if (vs->start_pts_from_audio && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && vs->start_pts > pkt->pts) {
-        vs->start_pts = pkt->pts;
-        vs->start_pts_from_audio = 0;
+    if (vs->start_pts_from_audio && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+        int64_t video_start = av_rescale_q(pkt->pts, st->time_base, AV_TIME_BASE_Q);
+        if (vs->start_pts > video_start) {
+            vs->start_pts = video_start;
+            vs->start_pts_from_audio = 0;
+        }
     }
 
     if (vs->has_video) {
@@ -2569,6 +2721,8 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
                     ((pkt->flags & AV_PKT_FLAG_KEY) || (hls->flags & HLS_SPLIT_BY_TIME));
         is_ref_pkt = (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) && (pkt->stream_index == vs->reference_stream_index);
     }
+    if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE)
+        is_ref_pkt = can_split = 0;
     if (pkt->pts == AV_NOPTS_VALUE)
         is_ref_pkt = can_split = 0;
 
@@ -2592,32 +2746,32 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
     }
 
     can_split = can_split && (pkt->pts - vs->end_pts > 0);
-    if (vs->packets_written && can_split && av_compare_ts(pkt->pts - vs->start_pts, st->time_base,
-                                                          end_pts, AV_TIME_BASE_Q) >= 0) {
-        int64_t new_start_pos;
+    if (vs->fmp4_audio_only) {
+        const MOVTrack *track = oc->streams[0]->priv_data;
+        can_split = can_split && track->sample_count != vs->fmp4_start_samples;
+    }
+    if (vs->packets_written && can_split && (av_rescale_q(pkt->pts, st->time_base, AV_TIME_BASE_Q) - vs->start_pts
+                                                          >= end_pts)) {
+        int64_t new_start_pos, cut_pts = AV_NOPTS_VALUE;
         int byterange_mode = (hls->flags & HLS_SINGLE_FILE) || (hls->max_seg_size > 0);
         double cur_duration;
 
+#if CONFIG_MP4_MUXER
+        if (hls->segment_type == SEGMENT_TYPE_FMP4 && is_ref_pkt &&
+            pkt->dts != AV_NOPTS_VALUE)
+            ff_mov_set_fragment_end_hint(oc, stream_index, pkt, st->time_base,
+                                         vs->fmp4_audio_only ? &cut_pts : NULL);
+#endif
         av_write_frame(oc, NULL); /* Flush any buffered data */
         new_start_pos = avio_tell(oc->pb);
         vs->size = new_start_pos - vs->start_pos;
         avio_flush(oc->pb);
-        if (hls->segment_type == SEGMENT_TYPE_FMP4) {
-            if (!vs->init_range_length) {
-                range_length = avio_close_dyn_buf(oc->pb, &vs->init_buffer);
-                if (range_length <= 0)
-                    return AVERROR(EINVAL);
-                avio_write(vs->out, vs->init_buffer, range_length);
-                if (!hls->resend_init_file)
-                    av_freep(&vs->init_buffer);
-                vs->init_range_length = range_length;
-                avio_open_dyn_buf(&oc->pb);
-                vs->packets_written = 0;
-                vs->start_pos = range_length;
-                if (!byterange_mode) {
-                    hlsenc_io_close(s, &vs->out, vs->base_output_dirname);
-                }
-            }
+        if (hls->segment_type == SEGMENT_TYPE_FMP4 && !vs->init_range_length) {
+            ret = hls_write_init_file(s, vs);
+            if (ret < 0)
+                return ret;
+            if (!byterange_mode)
+                hlsenc_io_close(s, &vs->out, vs->base_output_dirname);
         }
         if (!byterange_mode) {
             if (vs->vtt_avf) {
@@ -2626,7 +2780,7 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
         }
 
         if (hls->flags & HLS_SINGLE_FILE) {
-            ret = flush_dynbuf(vs, &range_length);
+            ret = flush_dynbuf(vs, &range_length, 0);
             av_freep(&vs->temp_buffer);
             if (ret < 0) {
                 return ret;
@@ -2673,8 +2827,9 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
                 if (hls->segment_type == SEGMENT_TYPE_FMP4) {
                     write_styp(vs->out);
                 }
-                ret = flush_dynbuf(vs, &range_length);
+                ret = flush_dynbuf(vs, &range_length, 0);
                 if (ret < 0) {
+                    ff_format_io_close(s, &vs->out);
                     av_freep(&filename);
                     av_dict_free(&options);
                     return ret;
@@ -2709,6 +2864,11 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
         }
 
         cur_duration = (double)(pkt->pts - vs->end_pts) * st->time_base.num / st->time_base.den;
+        cur_duration = fmp4_audio_duration(vs, cur_duration, cut_pts, 0);
+        if (vs->fmp4_audio_only) {
+            const MOVTrack *track = oc->streams[0]->priv_data;
+            vs->fmp4_start_samples = track->sample_count;
+        }
         ret = hls_append_segment(s, hls, vs, cur_duration, vs->start_pos, vs->size);
         vs->end_pts = pkt->pts;
         vs->duration = 0;
@@ -2769,14 +2929,9 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
     }
 
     vs->packets_written++;
+write_packet:
     if (oc->pb) {
         ret = ff_write_chained(oc, stream_index, pkt, s, 0);
-        vs->video_keyframe_size += pkt->size;
-        if ((st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) && (pkt->flags & AV_PKT_FLAG_KEY)) {
-            vs->video_keyframe_size = avio_tell(oc->pb);
-        } else {
-            vs->video_keyframe_pos = avio_tell(vs->out);
-        }
         if (hls->ignore_io_errors)
             ret = 0;
     }
@@ -2800,6 +2955,8 @@ static void hls_deinit(AVFormatContext *s)
         av_freep(&vs->vtt_m3u8_name);
 
         avformat_free_context(vs->vtt_avf);
+        if (vs->avf)
+            ffio_free_dyn_buf(&vs->avf->pb);
         avformat_free_context(vs->avf);
         if (hls->resend_init_file)
             av_freep(&vs->init_buffer);
@@ -2827,16 +2984,19 @@ static int hls_write_trailer(struct AVFormatContext *s)
     const char *proto = NULL;
     int use_temp_file = 0;
     int i;
-    int ret = 0;
+    int first_error = 0, ret = 0;
     VariantStream *vs = NULL;
     AVDictionary *options = NULL;
     int range_length, byterange_mode;
 
     for (i = 0; i < hls->nb_varstreams; i++) {
         char *filename = NULL;
+        int child_error = 0;
         vs = &hls->var_streams[i];
         oc = vs->avf;
         vtt_oc = vs->vtt_avf;
+        if (!oc->pb)
+            continue;
         old_filename = av_strdup(oc->url);
         use_temp_file = 0;
 
@@ -2856,26 +3016,21 @@ static int hls_write_trailer(struct AVFormatContext *s)
             return AVERROR(ENOMEM);
         }
 
-        if (hls->segment_type == SEGMENT_TYPE_FMP4) {
-            int range_length = 0;
-            if (!vs->init_range_length) {
-                uint8_t *buffer = NULL;
-                av_write_frame(oc, NULL); /* Flush any buffered data */
-
-                range_length = avio_close_dyn_buf(oc->pb, &buffer);
-                avio_write(vs->out, buffer, range_length);
-                av_freep(&buffer);
-                vs->init_range_length = range_length;
-                avio_open_dyn_buf(&oc->pb);
-                vs->packets_written = 0;
-                vs->start_pos = range_length;
-                byterange_mode = (hls->flags & HLS_SINGLE_FILE) || (hls->max_seg_size > 0);
-                if (!byterange_mode) {
-                    ff_format_io_close(s, &vs->out);
-                    hlsenc_io_close(s, &vs->out, vs->base_output_dirname);
-                }
+        ret = av_write_trailer(oc);
+        if (ret < 0)
+            goto child_failed;
+        if (hls->segment_type == SEGMENT_TYPE_FMP4 && !vs->init_range_length) {
+            ret = hls_write_init_file(s, vs);
+            if (ret < 0)
+                goto child_failed;
+            byterange_mode = (hls->flags & HLS_SINGLE_FILE) || (hls->max_seg_size > 0);
+            if (!byterange_mode) {
+                ff_format_io_close(s, &vs->out);
+                hlsenc_io_close(s, &vs->out, vs->base_output_dirname);
             }
         }
+        vs->duration = fmp4_audio_duration(vs, vs->duration + vs->dpp,
+                                          AV_NOPTS_VALUE, 1);
         if (!(hls->flags & HLS_SINGLE_FILE)) {
             set_http_options(s, &options, hls);
             ret = hlsenc_io_open(s, &vs->out, filename, &options);
@@ -2886,7 +3041,7 @@ static int hls_write_trailer(struct AVFormatContext *s)
             if (hls->segment_type == SEGMENT_TYPE_FMP4)
                 write_styp(vs->out);
         }
-        ret = flush_dynbuf(vs, &range_length);
+        ret = flush_dynbuf(vs, &range_length, 1);
         if (ret < 0)
             goto failed;
 
@@ -2915,7 +3070,6 @@ failed:
         av_freep(&vs->temp_buffer);
         av_dict_free(&options);
         av_freep(&filename);
-        av_write_trailer(oc);
         if (oc->url[0]) {
             proto = avio_find_protocol_name(oc->url);
             use_temp_file = proto && !strcmp(proto, "file") && (hls->flags & HLS_TEMP_FILE);
@@ -2932,29 +3086,41 @@ failed:
             }
         }
 
-        /* after av_write_trailer, then duration + 1 duration per packet */
-        hls_append_segment(s, hls, vs, vs->duration + vs->dpp, vs->start_pos, vs->size);
+        hls_append_segment(s, hls, vs, vs->duration, vs->start_pos, vs->size);
 
         sls_flag_file_rename(hls, vs, old_filename);
+        goto finalize_variant;
 
-        if (vtt_oc) {
-            if (vtt_oc->pb)
-                av_write_trailer(vtt_oc);
-            vs->size = avio_tell(vs->vtt_avf->pb) - vs->start_pos;
+child_failed:
+        /* Return the first child error after finalizing the remaining variants. */
+        child_error = 1;
+        if (!first_error)
+            first_error = ret;
+        ff_format_io_close(s, &vs->out);
+        ff_format_io_close(s, &vs->out_single_file);
+        av_freep(&filename);
+        av_dict_free(&options);
+
+finalize_variant:
+        if (vtt_oc && vtt_oc->pb) {
+            av_write_trailer(vtt_oc);
+            vs->size = avio_tell(vtt_oc->pb) - vs->start_pos;
             ff_format_io_close(s, &vtt_oc->pb);
         }
-        ret = hls_window(s, 1, vs);
-        if (ret < 0) {
-            av_log(s, AV_LOG_WARNING, "upload playlist failed, will retry with a new http session.\n");
-            ff_format_io_close(s, &vs->out);
-            hls_window(s, 1, vs);
+        if (!child_error || vs->segments) {
+            ret = hls_window(s, 1, vs);
+            if (ret < 0) {
+                av_log(s, AV_LOG_WARNING, "upload playlist failed, will retry with a new http session.\n");
+                ff_format_io_close(s, &vs->out);
+                hls_window(s, 1, vs);
+            }
         }
         ffio_free_dyn_buf(&oc->pb);
 
         av_free(old_filename);
     }
 
-    return 0;
+    return first_error;
 }
 
 
@@ -2967,7 +3133,6 @@ static int hls_init(AVFormatContext *s)
     const char *pattern;
     VariantStream *vs = NULL;
     const char *vtt_pattern = hls->flags & HLS_SINGLE_FILE ? ".vtt" : "%d.vtt";
-    char *p = NULL;
     int http_base_proto = ff_is_http_proto(s->url);
     int fmp4_init_filename_len = strlen(hls->fmp4_init_filename) + 1;
     double initial_program_date_time = av_gettime() / 1000000.0;
@@ -3064,6 +3229,8 @@ static int hls_init(AVFormatContext *s)
         vs->sequence  = hls->start_sequence;
         vs->start_pts = AV_NOPTS_VALUE;
         vs->end_pts   = AV_NOPTS_VALUE;
+        vs->fmp4_start_pts = AV_NOPTS_VALUE;
+        vs->fmp4_end_pts = AV_NOPTS_VALUE;
         vs->current_segment_final_filename_fmt[0] = '\0';
         vs->initial_prog_date_time = initial_program_date_time;
 
@@ -3080,28 +3247,25 @@ static int hls_init(AVFormatContext *s)
         if (vs->has_video > 1)
             av_log(s, AV_LOG_WARNING, "More than a single video stream present, expect issues decoding it.\n");
         if (hls->segment_type == SEGMENT_TYPE_FMP4) {
-            vs->oformat = av_guess_format("mp4", NULL, NULL);
-        } else {
-            vs->oformat = av_guess_format("mpegts", NULL, NULL);
-        }
-        if (!vs->oformat)
+#if CONFIG_MP4_MUXER
+            EXTERN const FFOutputFormat ff_mp4_muxer;
+            vs->oformat = &ff_mp4_muxer.p;
+#else
             return AVERROR_MUXER_NOT_FOUND;
+#endif
+        } else {
+            EXTERN const FFOutputFormat ff_mpegts_muxer;
+            vs->oformat = &ff_mpegts_muxer.p;
+        }
 
         if (hls->segment_filename) {
             ret = format_name(hls->segment_filename, &vs->basename, i, vs->varname);
             if (ret < 0)
                 return ret;
         } else {
-            p = strrchr(vs->m3u8_name, '.');
-            if (p)
-                *p = '\0';
-
-            vs->basename = av_asprintf("%s%s", vs->m3u8_name, pattern);
-            if (!vs->basename)
-                return AVERROR(ENOMEM);
-
-            if (p)
-                *p = '.';
+            ret = hls_append_segment_pattern(vs->m3u8_name, pattern, &vs->basename);
+            if (ret < 0)
+                return ret;
         }
 
         if (hls->segment_type == SEGMENT_TYPE_FMP4) {
@@ -3142,7 +3306,7 @@ static int hls_init(AVFormatContext *s)
                     vs->fmp4_init_filename = expanded;
                 }
 
-                p = strrchr(vs->m3u8_name, '/');
+                char *p = strrchr(vs->m3u8_name, '/');
                 if (p) {
                     char tmp = *(++p);
                     *p = '\0';
@@ -3162,29 +3326,24 @@ static int hls_init(AVFormatContext *s)
             return ret;
 
         if (vs->has_subtitle) {
-            vs->vtt_oformat = av_guess_format("webvtt", NULL, NULL);
-            if (!vs->vtt_oformat)
-                return AVERROR_MUXER_NOT_FOUND;
+            EXTERN const FFOutputFormat ff_webvtt_muxer;
+            vs->vtt_oformat = &ff_webvtt_muxer.p;
 
-            p = strrchr(vs->m3u8_name, '.');
-            if (p)
-                *p = '\0';
-
-            vs->vtt_basename = av_asprintf("%s%s", vs->m3u8_name, vtt_pattern);
-            if (!vs->vtt_basename)
-                return AVERROR(ENOMEM);
+            ret = hls_append_segment_pattern(vs->m3u8_name, vtt_pattern,
+                                              &vs->vtt_basename);
+            if (ret < 0)
+                return ret;
 
             if (hls->subtitle_filename) {
                 ret = format_name(hls->subtitle_filename, &vs->vtt_m3u8_name, i, vs->varname);
                 if (ret < 0)
                     return ret;
             } else {
-                vs->vtt_m3u8_name = av_asprintf("%s_vtt.m3u8", vs->m3u8_name);
-                if (!vs->vtt_m3u8_name)
-                    return AVERROR(ENOMEM);
+                ret = hls_append_segment_pattern(vs->m3u8_name, "_vtt.m3u8",
+                                                 &vs->vtt_m3u8_name);
+                if (ret < 0)
+                    return ret;
             }
-            if (p)
-                *p = '.';
         }
 
         if ((ret = hls_mux_init(s, vs)) < 0)

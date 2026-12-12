@@ -27,6 +27,7 @@
 
 #include <inttypes.h>
 
+#include "libavutil/crc.h"
 #include "libavutil/imgutils.h"
 #include "mathops.h"
 #include "avcodec.h"
@@ -286,6 +287,7 @@ int ff_h264_decode_seq_parameter_set(GetBitContext *gb, AVCodecContext *avctx,
 {
     int profile_idc, level_idc, constraint_set_flags = 0;
     unsigned int sps_id;
+    const unsigned data_offset = get_bits_count(gb) / 8;
     int i, log2_max_frame_num_minus4;
     SPS *sps;
     int ret;
@@ -294,7 +296,7 @@ int ff_h264_decode_seq_parameter_set(GetBitContext *gb, AVCodecContext *avctx,
     if (!sps)
         return AVERROR(ENOMEM);
 
-    sps->data_size = gb->buffer_end - gb->buffer;
+    sps->data_size = get_bits_bytesize(gb, 1);
     if (sps->data_size > sizeof(sps->data)) {
         av_log(avctx, AV_LOG_DEBUG, "Truncating likely oversized SPS\n");
         sps->data_size = sizeof(sps->data);
@@ -520,6 +522,11 @@ int ff_h264_decode_seq_parameter_set(GetBitContext *gb, AVCodecContext *avctx,
         sps->crop        = 0;
     }
 
+    /* SPS is zero-initialized; set the default unspecified SAR here so
+     * ff_set_sar() gets {0,1} when VUI is absent. decode_vui_parameters()
+     * overwrites it if VUI provides explicit SAR. */
+    sps->vui.sar = (AVRational){ 0, 1 };
+
     sps->vui_parameters_present_flag = get_bits1(gb);
     if (sps->vui_parameters_present_flag) {
         ret = decode_vui_parameters(gb, avctx, sps);
@@ -549,9 +556,6 @@ int ff_h264_decode_seq_parameter_set(GetBitContext *gb, AVCodecContext *avctx,
         }
     }
 
-    if (!sps->vui.sar.den)
-        sps->vui.sar.den = 1;
-
     if (avctx->debug & FF_DEBUG_PICT_INFO) {
         static const char csp[4][5] = { "Gray", "420", "422", "444" };
         av_log(avctx, AV_LOG_DEBUG,
@@ -572,6 +576,12 @@ int ff_h264_decode_seq_parameter_set(GetBitContext *gb, AVCodecContext *avctx,
                sps->bitstream_restriction_flag ? sps->num_reorder_frames : -1
                );
     }
+
+    /* Hash the payload only, as a nal_ref_idc change keeps the SPS:
+     * the normal reader has consumed the NAL header, the fallback
+     * reader starts at the payload. */
+    sps->payload_crc = av_crc(av_crc_get_table(AV_CRC_32_IEEE_LE), 0,
+                              sps->data + data_offset, sps->data_size - data_offset);
 
     /* check if this is a repeat of an already parsed SPS, then keep the
      * original one.
@@ -712,10 +722,10 @@ int ff_h264_decode_picture_parameter_set(GetBitContext *gb, AVCodecContext *avct
     if (!pps)
         return AVERROR(ENOMEM);
 
-    pps->data_size = gb->buffer_end - gb->buffer;
+    pps->data_size = get_bits_bytesize(gb, 1);
     if (pps->data_size > sizeof(pps->data)) {
         av_log(avctx, AV_LOG_DEBUG, "Truncating likely oversized PPS "
-               "(%"SIZE_SPECIFIER" > %"SIZE_SPECIFIER")\n",
+               "(%zu > %zu)\n",
                pps->data_size, sizeof(pps->data));
         pps->data_size = sizeof(pps->data);
     }

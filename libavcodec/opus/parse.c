@@ -31,24 +31,14 @@
 #include "libavutil/log.h"
 #include "libavutil/mem.h"
 
-#include "avcodec.h"
-#include "internal.h"
-#include "mathops.h"
+#include "libavcodec/avcodec.h"
+#include "libavcodec/internal.h"
+#include "libavcodec/mathops.h"
+#include "libavcodec/vorbis_data.h"
+
 #include "opus.h"
 #include "parse.h"
-#include "vorbis_data.h"
-
-static const uint16_t opus_frame_duration[32] = {
-    480, 960, 1920, 2880,
-    480, 960, 1920, 2880,
-    480, 960, 1920, 2880,
-    480, 960,
-    480, 960,
-    120, 240,  480,  960,
-    120, 240,  480,  960,
-    120, 240,  480,  960,
-    120, 240,  480,  960,
-};
+#include "tab.h"
 
 /**
  * Read a 1- or 2-byte frame length
@@ -257,7 +247,7 @@ int ff_opus_parse_packet(OpusPacket *pkt, const uint8_t *buf, int buf_size,
     pkt->data_size   = pkt->packet_size - padding;
 
     /* total packet duration cannot be larger than 120ms */
-    pkt->frame_duration = opus_frame_duration[pkt->config];
+    pkt->frame_duration = ff_opus_frame_duration[pkt->config];
     if (pkt->frame_duration * pkt->frame_count > OPUS_MAX_PACKET_DUR)
         goto fail;
 
@@ -294,19 +284,20 @@ static int channel_reorder_unknown(int nb_channels, int channel_idx)
 }
 
 av_cold int ff_opus_parse_extradata(AVCodecContext *avctx,
-                                    OpusParseContext *s)
+                                    OpusParseContext *s,
+                                    const uint8_t *header, int header_size)
 {
     static const uint8_t default_channel_map[2] = { 0, 1 };
 
     int (*channel_reorder)(int, int) = channel_reorder_unknown;
     int channels = avctx->ch_layout.nb_channels;
 
-    const uint8_t *extradata, *channel_map;
-    int extradata_size;
+    const uint8_t *extradata = header, *channel_map;
+    int extradata_size = header_size;
     int version, map_type, streams, stereo_streams, i, j, ret;
     AVChannelLayout layout = { 0 };
 
-    if (!avctx->extradata) {
+    if (!header) {
         if (channels > 2) {
             av_log(avctx, AV_LOG_ERROR,
                    "Multichannel configuration without extradata.\n");
@@ -314,9 +305,6 @@ av_cold int ff_opus_parse_extradata(AVCodecContext *avctx,
         }
         extradata      = opus_default_extradata;
         extradata_size = sizeof(opus_default_extradata);
-    } else {
-        extradata = avctx->extradata;
-        extradata_size = avctx->extradata_size;
     }
 
     if (extradata_size < 19) {
@@ -332,10 +320,8 @@ av_cold int ff_opus_parse_extradata(AVCodecContext *avctx,
     }
 
     avctx->delay = AV_RL16(extradata + 10);
-    if (avctx->internal)
-        avctx->internal->skip_samples = avctx->delay;
 
-    channels = avctx->extradata ? extradata[9] : (channels == 1) ? 1 : 2;
+    channels = header ? extradata[9] : (channels == 1) ? 1 : 2;
     if (!channels) {
         av_log(avctx, AV_LOG_ERROR, "Zero channel count specified in the extradata\n");
         return AVERROR_INVALIDDATA;
@@ -466,4 +452,3 @@ fail:
     av_channel_layout_uninit(&layout);
     return ret;
 }
-

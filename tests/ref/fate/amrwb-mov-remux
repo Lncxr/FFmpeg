@@ -1,0 +1,9 @@
+a35b64411b896045422ab8cb368f8bf4 *tests/data/fate/amrwb-mov-remux.mov
+31923 tests/data/fate/amrwb-mov-remux.mov
+#tb 0: 1/16000
+#media_type 0: audio
+#codec_id 0: amr_wb
+#sample_rate 0: 16000
+#channel_layout_name 0: mono
+0,          0,          0,      320,       61, 0xc8891fe9
+0,        320,        320,      320,       61, 0xc2562027

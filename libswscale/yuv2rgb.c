@@ -78,6 +78,10 @@ const int *sws_getCoefficients(int colorspace)
     Y                  = py_##l[2 * i + 1];         \
     dst_##l[2 * i + 1] = r[Y] + g[Y] + b[Y];
 
+#define PUTRGB_ODD(l, i, abase)                     \
+    Y                  = py_##l[2 * i];             \
+    dst_##l[2 * i]     = r[Y] + g[Y] + b[Y];
+
 #define PUTRGB24(l, i, abase)                       \
     Y                  = py_##l[2 * i];             \
     dst_##l[6 * i + 0] = r[Y];                      \
@@ -87,6 +91,12 @@ const int *sws_getCoefficients(int colorspace)
     dst_##l[6 * i + 3] = r[Y];                      \
     dst_##l[6 * i + 4] = g[Y];                      \
     dst_##l[6 * i + 5] = b[Y];
+
+#define PUTRGB24_ODD(l, i, abase)                   \
+    Y                  = py_##l[2 * i];             \
+    dst_##l[6 * i + 0] = r[Y];                      \
+    dst_##l[6 * i + 1] = g[Y];                      \
+    dst_##l[6 * i + 2] = b[Y];
 
 #define PUTBGR24(l, i, abase)                       \
     Y                  = py_##l[2 * i];             \
@@ -98,11 +108,21 @@ const int *sws_getCoefficients(int colorspace)
     dst_##l[6 * i + 4] = g[Y];                      \
     dst_##l[6 * i + 5] = r[Y];
 
+#define PUTBGR24_ODD(l, i, abase)                   \
+    Y                  = py_##l[2 * i];             \
+    dst_##l[6 * i + 0] = b[Y];                      \
+    dst_##l[6 * i + 1] = g[Y];                      \
+    dst_##l[6 * i + 2] = r[Y];
+
 #define PUTRGBA(l, i, abase)                        \
     Y                  = py_##l[2 * i];             \
     dst_##l[2 * i]     = r[Y] + g[Y] + b[Y] + ((uint32_t)(pa_##l[2 * i])     << abase); \
     Y                  = py_##l[2 * i + 1];         \
     dst_##l[2 * i + 1] = r[Y] + g[Y] + b[Y] + ((uint32_t)(pa_##l[2 * i + 1]) << abase);
+
+#define PUTRGBA_ODD(l, i, abase)                    \
+    Y                  = py_##l[2 * i];             \
+    dst_##l[2 * i]     = r[Y] + g[Y] + b[Y] + ((uint32_t)(pa_##l[2 * i])     << abase);
 
 #define PUTRGB48(l, i, abase)                       \
     Y                    = py_##l[ 2 * i];          \
@@ -114,6 +134,12 @@ const int *sws_getCoefficients(int colorspace)
     dst_##l[12 * i +  8] = dst_##l[12 * i +  9] = g[Y]; \
     dst_##l[12 * i + 10] = dst_##l[12 * i + 11] = b[Y];
 
+#define PUTRGB48_ODD(l, i, abase)                   \
+    Y                    = py_##l[ 2 * i];          \
+    dst_##l[12 * i +  0] = dst_##l[12 * i +  1] = r[Y]; \
+    dst_##l[12 * i +  2] = dst_##l[12 * i +  3] = g[Y]; \
+    dst_##l[12 * i +  4] = dst_##l[12 * i +  5] = b[Y];
+
 #define PUTBGR48(l, i, abase)                       \
     Y                    = py_##l[2 * i];           \
     dst_##l[12 * i +  0] = dst_##l[12 * i +  1] = b[Y]; \
@@ -124,6 +150,12 @@ const int *sws_getCoefficients(int colorspace)
     dst_##l[12 * i +  8] = dst_##l[12 * i +  9] = g[Y]; \
     dst_##l[12 * i + 10] = dst_##l[12 * i + 11] = r[Y];
 
+#define PUTBGR48_ODD(l, i, abase)                   \
+    Y                    = py_##l[2 * i];           \
+    dst_##l[12 * i +  0] = dst_##l[12 * i +  1] = b[Y]; \
+    dst_##l[12 * i +  2] = dst_##l[12 * i +  3] = g[Y]; \
+    dst_##l[12 * i +  4] = dst_##l[12 * i +  5] = r[Y];
+
 #define PUTGBRP(l, i, abase)                        \
     Y                   = py_##l[2 * i];            \
     dst_##l [2 * i + 0] = g[Y];                     \
@@ -133,6 +165,12 @@ const int *sws_getCoefficients(int colorspace)
     dst_##l [2 * i + 1] = g[Y];                     \
     dst1_##l[2 * i + 1] = b[Y];                     \
     dst2_##l[2 * i + 1] = r[Y];
+
+#define PUTGBRP_ODD(l, i, abase)                    \
+    Y                   = py_##l[2 * i];            \
+    dst_##l [2 * i + 0] = g[Y];                     \
+    dst1_##l[2 * i + 0] = b[Y];                     \
+    dst2_##l[2 * i + 0] = r[Y];
 
 #define YUV2RGBFUNC(func_name, dst_type, alpha, yuv422, nb_dst_planes)      \
     static int func_name(SwsInternal *c, const uint8_t *const src[],         \
@@ -147,14 +185,14 @@ const int *sws_getCoefficients(int colorspace)
                 (dst_type *)(dst[0] + (yd)     * dstStride[0]);             \
             dst_type *dst_2 =                                               \
                 (dst_type *)(dst[0] + (yd + 1) * dstStride[0]);             \
-            dst_type av_unused *dst1_1, *dst1_2, *dst2_1, *dst2_2;          \
-            dst_type av_unused *r, *g, *b;                                  \
+            av_unused dst_type *dst1_1, *dst1_2, *dst2_1, *dst2_2;          \
+            av_unused dst_type *r, *g, *b;                                  \
             const uint8_t *py_1 = src[0] +  y       * srcStride[0];         \
             const uint8_t *py_2 = py_1   +            srcStride[0];         \
-            const uint8_t av_unused *pu_1 = src[1] + (y >> !yuv422) * srcStride[1]; \
-            const uint8_t av_unused *pv_1 = src[2] + (y >> !yuv422) * srcStride[2]; \
-            const uint8_t av_unused *pu_2, *pv_2;                           \
-            const uint8_t av_unused *pa_1, *pa_2;                           \
+            av_unused const uint8_t *pu_1 = src[1] + (y >> !yuv422) * srcStride[1]; \
+            av_unused const uint8_t *pv_1 = src[2] + (y >> !yuv422) * srcStride[2]; \
+            av_unused const uint8_t *pu_2, *pv_2;                           \
+            av_unused const uint8_t *pa_1, *pa_2;                           \
             unsigned int h_size = c->opts.dst_w >> 3;                       \
             if (nb_dst_planes > 1) {                                        \
                 dst1_1 = (dst_type *)(dst[1] + (yd)     * dstStride[1]);    \
@@ -171,7 +209,7 @@ const int *sws_getCoefficients(int colorspace)
                 pa_2 = pa_1   +     srcStride[3];                           \
             }                                                               \
             while (h_size--) {                                              \
-                int av_unused U, V, Y;                                      \
+                av_unused int U, V, Y;                                      \
 
 #define ENDYUV2RGBLINE(dst_delta, ss, alpha, yuv422, nb_dst_planes) \
     pu_1  += 4 >> ss;                               \
@@ -196,7 +234,7 @@ const int *sws_getCoefficients(int colorspace)
     }                                               \
     }                                               \
     if (c->opts.dst_w & (4 >> ss)) {                \
-        int av_unused Y, U, V;                      \
+        av_unused int Y, U, V;                      \
 
 #define ENDYUV2RGBFUNC()                            \
             }                                       \
@@ -233,6 +271,10 @@ const int *sws_getCoefficients(int colorspace)
         LOADCHROMA(1, 0);                                               \
         PUTFUNC(1, 0, abase);                                           \
         PUTFUNC(2, 0, abase);                                           \
+    ENDYUV2RGBLINE(dst_delta, 2, alpha, 0, nb_dst_planes)               \
+        LOADCHROMA(1, 0);                                               \
+        PUTFUNC##_ODD(1, 0, abase);                                     \
+        PUTFUNC##_ODD(2, 0, abase);                                     \
     ENDYUV2RGBFUNC()
 
 #define YUV422FUNC(func_name, dst_type, alpha, abase, PUTFUNC, dst_delta, nb_dst_planes) \
@@ -278,6 +320,12 @@ const int *sws_getCoefficients(int colorspace)
                                                                         \
         LOADCHROMA(2, 0);                                               \
         PUTFUNC(2, 0, abase);                                           \
+    ENDYUV2RGBLINE(dst_delta, 2, alpha, 1, nb_dst_planes)               \
+        LOADCHROMA(1, 0);                                               \
+        PUTFUNC##_ODD(1, 0, abase);                                     \
+                                                                        \
+        LOADCHROMA(2, 0);                                               \
+        PUTFUNC##_ODD(2, 0, abase);                                     \
     ENDYUV2RGBFUNC()
 
 #define YUV420FUNC_DITHER(func_name, dst_type, LOADDITHER, PUTFUNC, dst_delta) \
@@ -315,6 +363,12 @@ const int *sws_getCoefficients(int colorspace)
         LOADCHROMA(1, 0);                                               \
         PUTFUNC(1, 0, 0);                                               \
         PUTFUNC(2, 0, 0 + 8);                                           \
+    ENDYUV2RGBLINE(dst_delta, 2, 0, 0, 1)                               \
+        LOADDITHER                                                      \
+                                                                        \
+        LOADCHROMA(1, 0);                                               \
+        PUTFUNC##_ODD(1, 0, (c->opts.dst_w & 6));                       \
+        PUTFUNC##_ODD(2, 0, ((c->opts.dst_w & 6) + 8));                 \
     ENDYUV2RGBFUNC()
 
 #define YUV422FUNC_DITHER(func_name, dst_type, LOADDITHER, PUTFUNC, dst_delta) \
@@ -366,6 +420,14 @@ const int *sws_getCoefficients(int colorspace)
                                                                         \
         LOADCHROMA(2, 0);                                               \
         PUTFUNC(2, 0, 0 + 8);                                           \
+    ENDYUV2RGBLINE(dst_delta, 2, 0, 1, 1)                               \
+        LOADDITHER                                                      \
+                                                                        \
+        LOADCHROMA(1, 0);                                               \
+        PUTFUNC##_ODD(1, 0, (c->opts.dst_w & 6));                       \
+                                                                        \
+        LOADCHROMA(2, 0);                                               \
+        PUTFUNC##_ODD(2, 0, ((c->opts.dst_w & 6) + 8));                 \
     ENDYUV2RGBFUNC()
 
 #define LOADDITHER16                                    \
@@ -383,6 +445,12 @@ const int *sws_getCoefficients(int colorspace)
                          g[Y + e16[1 + o]] +        \
                          b[Y + f16[1 + o]];
 
+#define PUTRGB16_ODD(l, i, o)                       \
+    Y                  = py_##l[2 * i];             \
+    dst_##l[2 * i]     = r[Y + d16[0 + o]] +        \
+                         g[Y + e16[0 + o]] +        \
+                         b[Y + f16[0 + o]];
+
 #define LOADDITHER15                                    \
     const uint8_t *d16 = ff_dither_2x2_8[y & 1];        \
     const uint8_t *e16 = ff_dither_2x2_8[(y & 1)^1];
@@ -397,6 +465,12 @@ const int *sws_getCoefficients(int colorspace)
                          g[Y + d16[0 + o]] +        \
                          b[Y + e16[1 + o]];
 
+#define PUTRGB15_ODD(l, i, o)                       \
+    Y                  = py_##l[2 * i];             \
+    dst_##l[2 * i]     = r[Y + d16[0 + o]] +        \
+                         g[Y + d16[1 + o]] +        \
+                         b[Y + e16[0 + o]];
+
 #define LOADDITHER12                                    \
     const uint8_t *d16 = ff_dither_4x4_16[y & 3];
 
@@ -409,6 +483,12 @@ const int *sws_getCoefficients(int colorspace)
     dst_##l[2 * i + 1] = r[Y + d16[1 + o]] +        \
                          g[Y + d16[1 + o]] +        \
                          b[Y + d16[1 + o]];
+
+#define PUTRGB12_ODD(l, i, o)                       \
+    Y                  = py_##l[2 * i];             \
+    dst_##l[2 * i]     = r[Y + d16[0 + o]] +        \
+                         g[Y + d16[0 + o]] +        \
+                         b[Y + d16[0 + o]];
 
 #define LOADDITHER8                                     \
     const uint8_t *d32 = ff_dither_8x8_32[yd & 7];      \
@@ -423,6 +503,12 @@ const int *sws_getCoefficients(int colorspace)
     dst_##l[2 * i + 1] = r[Y + d32[1 + o]] +        \
                          g[Y + d32[1 + o]] +        \
                          b[Y + d64[1 + o]];
+
+#define PUTRGB8_ODD(l, i, o)                        \
+    Y                  = py_##l[2 * i];             \
+    dst_##l[2 * i]     = r[Y + d32[0 + o]] +        \
+                         g[Y + d32[0 + o]] +        \
+                         b[Y + d64[0 + o]];
 
 #define LOADDITHER4D                                    \
     const uint8_t * d64 = ff_dither_8x8_73[yd & 7];     \
@@ -440,6 +526,13 @@ const int *sws_getCoefficients(int colorspace)
               b[Y + d128[1 + o]]) << 4;             \
     dst_##l[i] = acc;
 
+#define PUTRGB4D_ODD(l, i, o)                       \
+    Y      = py_##l[2 * i];                         \
+    acc    = r[Y + d128[0 + o]] +                   \
+             g[Y +  d64[0 + o]] +                   \
+             b[Y + d128[0 + o]];                    \
+    dst_##l[i] = acc << 4;
+
 #define LOADDITHER4DB                                   \
     const uint8_t *d64  = ff_dither_8x8_73[yd & 7];     \
     const uint8_t *d128 = ff_dither_8x8_220[yd & 7];
@@ -453,6 +546,12 @@ const int *sws_getCoefficients(int colorspace)
     dst_##l[2 * i + 1] = r[Y + d128[1 + o]] +       \
                          g[Y +  d64[1 + o]] +       \
                          b[Y + d128[1 + o]];
+
+#define PUTRGB4DB_ODD(l, i, o)                      \
+    Y                  = py_##l[2 * i];             \
+    dst_##l[2 * i]     = r[Y + d128[0 + o]] +       \
+                         g[Y +  d64[0 + o]] +       \
+                         b[Y + d128[0 + o]];
 
 YUV2RGBFUNC(yuv2rgb_c_1_ordered_dither, uint8_t, 0, 0, 1)
     const uint8_t *d128 = ff_dither_8x8_220[yd & 7];
@@ -486,7 +585,7 @@ YUV2RGBFUNC(yuv2rgb_c_1_ordered_dither, uint8_t, 0, 0, 1)
     dst_2 += 1;
     }
     if (c->opts.dst_w & 7) {
-        int av_unused Y, U, V;
+        av_unused int Y, U, V;
         int pixels_left = c->opts.dst_w & 7;
     const uint8_t *d128 = ff_dither_8x8_220[yd & 7];
     char out_1 = 0, out_2 = 0;
@@ -568,6 +667,8 @@ SwsFunc ff_yuv2rgb_get_func_ptr(SwsInternal *c)
     t = ff_yuv2rgb_init_x86(c);
 #elif ARCH_LOONGARCH64
     t = ff_yuv2rgb_init_loongarch(c);
+#elif ARCH_AARCH64
+    t = ff_yuv2rgb_init_aarch64(c);
 #endif
 
     if (t)
@@ -589,6 +690,7 @@ SwsFunc ff_yuv2rgb_get_func_ptr(SwsInternal *c)
         case AV_PIX_FMT_ABGR:
             if (CONFIG_SWSCALE_ALPHA && isALPHA(c->opts.src_format))
                 return yuva422p_argb_c;
+            av_fallthrough;
         case AV_PIX_FMT_RGBA:
         case AV_PIX_FMT_BGRA:
             return (CONFIG_SWSCALE_ALPHA && isALPHA(c->opts.src_format)) ? yuva422p_rgba_c : yuv422p_rgb32_c;
@@ -596,11 +698,15 @@ SwsFunc ff_yuv2rgb_get_func_ptr(SwsInternal *c)
             return yuv422p_rgb24_c;
         case AV_PIX_FMT_BGR24:
             return yuv422p_bgr24_c;
-        case AV_PIX_FMT_RGB565:
-        case AV_PIX_FMT_BGR565:
+        case AV_PIX_FMT_RGB565BE:
+        case AV_PIX_FMT_BGR565BE:
+        case AV_PIX_FMT_RGB565LE:
+        case AV_PIX_FMT_BGR565LE:
             return yuv422p_bgr16;
-        case AV_PIX_FMT_RGB555:
-        case AV_PIX_FMT_BGR555:
+        case AV_PIX_FMT_RGB555BE:
+        case AV_PIX_FMT_BGR555BE:
+        case AV_PIX_FMT_RGB555LE:
+        case AV_PIX_FMT_BGR555LE:
             return yuv422p_bgr15;
         case AV_PIX_FMT_RGB444:
         case AV_PIX_FMT_BGR444:
@@ -631,6 +737,7 @@ SwsFunc ff_yuv2rgb_get_func_ptr(SwsInternal *c)
         case AV_PIX_FMT_ABGR:
             if (CONFIG_SWSCALE_ALPHA && isALPHA(c->opts.src_format))
                 return yuva2argb_c;
+            av_fallthrough;
         case AV_PIX_FMT_RGBA:
         case AV_PIX_FMT_BGRA:
             return (CONFIG_SWSCALE_ALPHA && isALPHA(c->opts.src_format)) ? yuva2rgba_c : yuv2rgb_c_32;
@@ -638,11 +745,15 @@ SwsFunc ff_yuv2rgb_get_func_ptr(SwsInternal *c)
             return yuv2rgb_c_24_rgb;
         case AV_PIX_FMT_BGR24:
             return yuv2rgb_c_24_bgr;
-        case AV_PIX_FMT_RGB565:
-        case AV_PIX_FMT_BGR565:
+        case AV_PIX_FMT_RGB565BE:
+        case AV_PIX_FMT_BGR565BE:
+        case AV_PIX_FMT_RGB565LE:
+        case AV_PIX_FMT_BGR565LE:
             return yuv2rgb_c_16_ordered_dither;
-        case AV_PIX_FMT_RGB555:
-        case AV_PIX_FMT_BGR555:
+        case AV_PIX_FMT_RGB555BE:
+        case AV_PIX_FMT_BGR555BE:
+        case AV_PIX_FMT_RGB555LE:
+        case AV_PIX_FMT_BGR555LE:
             return yuv2rgb_c_15_ordered_dither;
         case AV_PIX_FMT_RGB444:
         case AV_PIX_FMT_BGR444:
@@ -953,7 +1064,7 @@ av_cold int ff_yuv2rgb_c_init_tables(SwsInternal *c, const int inv_table[4],
         fill_gv_table(c->table_gV, 4, cgv);
         break;
     default:
-        if(!isPlanar(c->opts.dst_format) || bpp <= 24)
+        if ((!isPlanar(c->opts.dst_format) && !isFloat(c->opts.dst_format)) || bpp <= 24)
             av_log(c, AV_LOG_ERROR, "%ibpp not supported by yuv2rgb\n", bpp);
         return AVERROR(EINVAL);
     }

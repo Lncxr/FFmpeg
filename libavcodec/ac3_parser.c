@@ -31,6 +31,7 @@
 #include "ac3_parser_internal.h"
 #include "aac_ac3_parser.h"
 #include "get_bits.h"
+#include "parser_internal.h"
 
 
 #define AC3_HEADER_SIZE 7
@@ -443,20 +444,19 @@ int av_ac3_parse_header(const uint8_t *buf, size_t size,
 static int ac3_sync(uint64_t state, int *need_next_header, int *new_frame_start)
 {
     int err;
-    union {
-        uint64_t u64;
-        uint8_t  u8[8 + AV_INPUT_BUFFER_PADDING_SIZE];
-    } tmp = { av_be2ne64(state) };
+    /* The header parser also reads past the sync window. */
+    uint8_t tmp[8 + AV_INPUT_BUFFER_PADDING_SIZE] = { 0 };
     AC3HeaderInfo hdr;
     GetBitContext gbc;
 
-    if (tmp.u8[1] == 0x77 && tmp.u8[2] == 0x0b) {
-        FFSWAP(uint8_t, tmp.u8[1], tmp.u8[2]);
-        FFSWAP(uint8_t, tmp.u8[3], tmp.u8[4]);
-        FFSWAP(uint8_t, tmp.u8[5], tmp.u8[6]);
+    AV_WB64(tmp, state);
+    if (tmp[1] == 0x77 && tmp[2] == 0x0b) {
+        FFSWAP(uint8_t, tmp[1], tmp[2]);
+        FFSWAP(uint8_t, tmp[3], tmp[4]);
+        FFSWAP(uint8_t, tmp[5], tmp[6]);
     }
 
-    init_get_bits(&gbc, tmp.u8+8-AC3_HEADER_SIZE, 54);
+    init_get_bits(&gbc, tmp + 8 - AC3_HEADER_SIZE, 54);
     err = ff_ac3_parse_header(&gbc, &hdr);
 
     if(err < 0)
@@ -477,12 +477,12 @@ static av_cold int ac3_parse_init(AVCodecParserContext *s1)
 }
 
 
-const AVCodecParser ff_ac3_parser = {
-    .codec_ids      = { AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3 },
+const FFCodecParser ff_ac3_parser = {
+    PARSER_CODEC_LIST(AV_CODEC_ID_AC3, AV_CODEC_ID_EAC3),
     .priv_data_size = sizeof(AACAC3ParseContext),
-    .parser_init    = ac3_parse_init,
-    .parser_parse   = ff_aac_ac3_parse,
-    .parser_close   = ff_parse_close,
+    .init           = ac3_parse_init,
+    .parse          = ff_aac_ac3_parse,
+    .close          = ff_parse_close,
 };
 
 #else

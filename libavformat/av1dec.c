@@ -48,7 +48,7 @@ static int get_score(int type, int *seq)
         return -1;
     case AV1_OBU_FRAME:
     case AV1_OBU_FRAME_HEADER:
-        return *seq ? AVPROBE_SCORE_EXTENSION + 1 : 0;
+        return *seq ? AVPROBE_SCORE_EXTENSION + 2 : 0;
     case AV1_OBU_METADATA:
     case AV1_OBU_PADDING:
         return -1;
@@ -225,8 +225,17 @@ static int annexb_read_packet(AVFormatContext *s, AVPacket *pkt)
 {
     AV1DemuxContext *const c = s->priv_data;
     uint32_t obu_unit_size;
-    int64_t pos = c->pos;
+    int64_t pos;
     int ret, len;
+
+    if (s->io_repositioned) {
+        av_bsf_flush(c->bsf);
+        c->temporal_unit_size = 0;
+        c->frame_unit_size = 0;
+        c->pos = avio_tell(s->pb);
+        s->io_repositioned = 0;
+    }
+    pos = c->pos;
 
 retry:
     if (avio_feof(s->pb)) {
@@ -293,7 +302,7 @@ const FFInputFormat ff_av1_demuxer = {
     .p.name         = "av1",
     .p.long_name    = NULL_IF_CONFIG_SMALL("AV1 Annex B"),
     .p.extensions   = "obu",
-    .p.flags        = AVFMT_GENERIC_INDEX | AVFMT_NOTIMESTAMPS,
+    .p.flags        = AVFMT_GENERIC_INDEX | AVFMT_NO_BYTE_SEEK | AVFMT_NOTIMESTAMPS,
     .p.priv_class   = &av1_demuxer_class,
     .priv_data_size = sizeof(AV1DemuxContext),
     .flags_internal = FF_INFMT_FLAG_INIT_CLEANUP,
@@ -368,6 +377,8 @@ static int obu_probe(const AVProbeData *p)
         ret = get_score(type, &seq);
         if (ret >= 0)
             return ret;
+        if (p->buf_size == cnt)
+            return AVERROR(EAGAIN);
     }
     return 0;
 }

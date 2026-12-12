@@ -76,9 +76,24 @@ It may be needed to increase max_interleave_delta to avoid flushing the longer
 streams before EOF.
 @end table
 
+@item seek_flags @var{flags} (@emph{input})
+Set flags added to every seek. Default is none.
+
+Possible values:
+@table @samp
+@item any
+Allow seeking to non-keyframes on demuxer level when supported.
+@item preroll
+Move the target of a seek back by the audio pre-roll, for a caller that
+decodes. The seek can then land on an earlier video keyframe.
+In MP4 and MOV, it also lands on an earlier video key sample when the
+recovery point of the one before the target comes after it, as with intra
+refresh, for the codecs whose parser tracks recovery points.
+@end table
+
 @item seek2any @var{integer} (@emph{input})
 Allow seeking to non-keyframes on demuxer level when supported if set to 1.
-Default is 0.
+Default is 0. This option is deprecated, use @code{seek_flags any} instead.
 
 @item analyzeduration @var{integer} (@emph{input})
 Specify how many microseconds are analyzed to probe the input. A
@@ -100,6 +115,9 @@ Print specific debug info.
 Possible values:
 @table @samp
 @item ts
+Print timestamp information.
+@item id3v2
+Print ID3v2 frame data when demuxing files containing ID3v2 tags.
 @end table
 
 @item max_delay @var{integer} (@emph{input/output})

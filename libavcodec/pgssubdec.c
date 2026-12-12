@@ -236,7 +236,7 @@ static int parse_object_segment(AVCodecContext *avctx,
     PGSSubObject *object;
 
     uint8_t sequence_desc;
-    unsigned int rle_bitmap_len, width, height;
+    int rle_bitmap_len, width, height;
     int id;
 
     if (buf_size <= 4)
@@ -265,7 +265,14 @@ static int parse_object_segment(AVCodecContext *avctx,
         if (buf_size > object->rle_remaining_len)
             return AVERROR_INVALIDDATA;
 
+        uint8_t *rle = av_fast_realloc(object->rle, &object->rle_buffer_size,
+                                       object->rle_data_len + buf_size + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (!rle)
+            return AVERROR(ENOMEM);
+        object->rle = rle;
+
         memcpy(object->rle + object->rle_data_len, buf, buf_size);
+        memset(object->rle + object->rle_data_len + buf_size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
         object->rle_data_len += buf_size;
         object->rle_remaining_len -= buf_size;
 
@@ -299,7 +306,7 @@ static int parse_object_segment(AVCodecContext *avctx,
     object->w = width;
     object->h = height;
 
-    av_fast_padded_malloc(&object->rle, &object->rle_buffer_size, rle_bitmap_len);
+    av_fast_padded_malloc(&object->rle, &object->rle_buffer_size, buf_size);
 
     if (!object->rle) {
         object->rle_data_len = 0;
@@ -447,7 +454,7 @@ static int parse_presentation_segment(AVCodecContext *avctx,
         PGSSubObjectRef *const object = &ctx->presentation.objects[i];
 
         if (buf_end - buf < 8) {
-            av_log(avctx, AV_LOG_ERROR, "Insufficent space for object\n");
+            av_log(avctx, AV_LOG_ERROR, "Insufficient space for object\n");
             ctx->presentation.object_count = i;
             return AVERROR_INVALIDDATA;
         }
@@ -537,6 +544,16 @@ static int display_end_segment(AVCodecContext *avctx, AVSubtitle *sub,
         sub->rects[sub->num_rects++] = rect;
         rect->type = SUBTITLE_BITMAP;
 
+        /* Allocate the palette now so that the error paths below, which
+         * leave the rect empty, still hand consumers a complete bitmap
+         * rect rather than one with a NULL palette. */
+        rect->nb_colors = 256;
+        rect->data[1]   = av_mallocz(AVPALETTE_SIZE);
+        if (!rect->data[1])
+            return AVERROR(ENOMEM);
+        if (!ctx->forced_subs_only || ctx->presentation.objects[i].composition_flag & 0x40)
+            memcpy(rect->data[1], palette->clut, rect->nb_colors * sizeof(uint32_t));
+
         /* Process bitmap */
         object = find_object(ctx->presentation.objects[i].id, &ctx->objects);
         if (!object) {
@@ -577,14 +594,6 @@ static int display_end_segment(AVCodecContext *avctx, AVSubtitle *sub,
                 continue;
             }
         }
-        /* Allocate memory for colors */
-        rect->nb_colors = 256;
-        rect->data[1]   = av_mallocz(AVPALETTE_SIZE);
-        if (!rect->data[1])
-            return AVERROR(ENOMEM);
-
-        if (!ctx->forced_subs_only || ctx->presentation.objects[i].composition_flag & 0x40)
-            memcpy(rect->data[1], palette->clut, rect->nb_colors * sizeof(uint32_t));
     }
     return 1;
 }

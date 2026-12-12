@@ -101,8 +101,8 @@ static int filter_slice(AVFilterContext *ctx, void *arg, int job, int nb_jobs)
     int plane;
 
     for (plane = 0; plane < 4 && src1->data[plane] && src2->data[plane]; plane++) {
-        const int start = (s->height[plane] *  job   ) / nb_jobs;
-        const int end   = (s->height[plane] * (job+1)) / nb_jobs;
+        const int start = ff_slice_pos(s->height[plane], job, nb_jobs);
+        const int end   = ff_slice_pos(s->height[plane], job + 1, nb_jobs);
         uint8_t *src1_data = src1->data[plane] + start * src1->linesize[plane];
         uint8_t *src2_data = src2->data[plane] + start * src2->linesize[plane];
         uint8_t *dst_data  = work->data[plane] + start * work->linesize[plane];
@@ -262,7 +262,7 @@ void ff_framerate_init(FrameRateContext *s)
         s->blend_factor_max = 1 << BLEND_FACTOR_DEPTH(16);
         s->blend = blend_frames16_c;
     }
-#if ARCH_X86
+#if ARCH_X86 && HAVE_X86ASM
     ff_framerate_init_x86(s);
 #endif
 }
@@ -282,7 +282,7 @@ static int config_input(AVFilterLink *inlink)
 
     s->bitdepth = pix_desc->comp[0].depth;
 
-    s->sad = ff_scene_sad_get_fn(s->bitdepth == 8 ? 8 : 16);
+    s->sad = ff_scene_sad_get_fn(s->bitdepth);
     if (!s->sad)
         return AVERROR(EINVAL);
 

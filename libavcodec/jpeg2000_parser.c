@@ -25,6 +25,7 @@
  */
 
 #include "parser.h"
+#include "parser_internal.h"
 
 /* Whether frame is jp2 file or codestream
 */
@@ -44,6 +45,7 @@ typedef struct JPEG2000ParserContext {
     uint8_t skipped_codestream;
     uint8_t read_tp;
     uint8_t in_codestream;
+    uint8_t skip_to_eoc;
 } JPEG2000ParserContext;
 
 static inline void reset_context(JPEG2000ParserContext *m)
@@ -59,6 +61,7 @@ static inline void reset_context(JPEG2000ParserContext *m)
     m->skip_bytes = 0;
     m->read_tp = 0;
     m->in_codestream = 0;
+    m->skip_to_eoc = 0;
 }
 
 /* Returns 1 if marker has any data which can be skipped
@@ -121,11 +124,17 @@ static int find_frame_end(JPEG2000ParserContext *m, const uint8_t *buf, int buf_
         }
         if (m->read_tp) { // Find out how many bytes inside Tile part codestream to skip.
             if (m->read_tp == 1) {
-                m->skip_bytes = (state64 & 0xFFFFFFFF) - 9 > 0?
+                m->skip_bytes = (state64 & 0xFFFFFFFF) > 9 ?
                                 (state64 & 0xFFFFFFFF) - 9 : 0;
             }
             m->read_tp--;
             continue;
+        }
+        if (m->skip_to_eoc) {
+            if ((state64 & 0xFFFF) == 0xFF91)
+                m->skip_bytes = 5;
+            if ((state64 & 0xFFFF) != 0xFFD9)
+                continue;
         }
         if (m->fheader_read) {
             if (m->fheader_read == 1) {
@@ -161,9 +170,12 @@ static int find_frame_end(JPEG2000ParserContext *m, const uint8_t *buf, int buf_
                 return i + 1; // End of frame detected, return frame size.
             }
             m->in_codestream = 0;
+            m->skip_to_eoc = 0;
         } else if (m->in_codestream) {
             if ((state64 & 0xFFFF) == 0xFF90) { // Are we in tile part header?
                 m->read_tp = 8;
+            } else if ((state64 & 0xFFFF) == 0xFF93) {
+                m->skip_to_eoc = 1;
             } else if (info_marker((state64 & 0xFFFF0000)>>16) && pc->frame_start_found && (state64 & 0xFFFF)) {
                 // Calculate number of bytes to skip to get to end of the next marker.
                 m->skip_bytes = (state64 & 0xFFFF)-1;
@@ -211,9 +223,9 @@ static int jpeg2000_parse(AVCodecParserContext *s,
     return next;
 }
 
-const AVCodecParser ff_jpeg2000_parser = {
-    .codec_ids      = { AV_CODEC_ID_JPEG2000 },
+const FFCodecParser ff_jpeg2000_parser = {
+    PARSER_CODEC_LIST(AV_CODEC_ID_JPEG2000),
     .priv_data_size = sizeof(JPEG2000ParserContext),
-    .parser_parse   = jpeg2000_parse,
-    .parser_close   = ff_parse_close,
+    .parse          = jpeg2000_parse,
+    .close          = ff_parse_close,
 };

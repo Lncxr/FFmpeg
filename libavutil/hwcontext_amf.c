@@ -16,13 +16,25 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include "mem.h"
 #include "buffer.h"
-#include "common.h"
+#include "pixfmt.h"
+#include "pixdesc.h"
+#include "imgutils.h"
 #include "hwcontext.h"
 #include "hwcontext_amf.h"
 #include "hwcontext_internal.h"
 #include "hwcontext_amf_internal.h"
+#include "internal.h"
+
+#include "libavutil/thread.h"
+#include "libavutil/avassert.h"
+
+#include <AMF/core/Surface.h>
+#include <AMF/core/Trace.h>
+
 #if CONFIG_VULKAN
+#include <AMF/core/VulkanAMF.h>
 #include "hwcontext_vulkan.h"
 #endif
 #if CONFIG_D3D11VA
@@ -35,13 +47,6 @@
 #define COBJMACROS
 #include "libavutil/hwcontext_dxva2.h"
 #endif
-#include "mem.h"
-#include "pixdesc.h"
-#include "pixfmt.h"
-#include "imgutils.h"
-#include "libavutil/avassert.h"
-#include <AMF/core/Surface.h>
-#include <AMF/core/Trace.h>
 #ifdef _WIN32
 #include "compat/w32dlfcn.h"
 #else
@@ -49,6 +54,22 @@
 #endif
 #define FFMPEG_AMF_WRITER_ID L"ffmpeg_amf"
 
+typedef struct AMFDevicePriv {
+    AVAMFDeviceContext p;
+#if CONFIG_VULKAN
+    AMFVulkanDevice    vk_dev;
+#endif
+} AMFDevicePriv;
+
+static void amf_lock_default(void *opaque)
+{
+    ff_mutex_lock((AVMutex*)opaque);
+}
+
+static void amf_unlock_default(void *opaque)
+{
+    ff_mutex_unlock((AVMutex*)opaque);
+}
 
 typedef struct AmfTraceWriter {
     AMFTraceWriterVtbl *vtblp;
@@ -137,7 +158,165 @@ enum AVPixelFormat av_amf_to_av_format(enum AMF_SURFACE_FORMAT fmt)
             return format_map[i].av_format;
         }
     }
-    return AMF_SURFACE_UNKNOWN;
+    return AV_PIX_FMT_NONE;
+}
+
+enum AMF_VIDEO_CONVERTER_COLOR_PROFILE_ENUM av_amf_get_color_profile(enum AVColorRange color_range, enum AVColorSpace color_space)
+{
+    switch (color_space) {
+    case AVCOL_SPC_SMPTE170M:
+        if (color_range == AVCOL_RANGE_JPEG) {
+            return AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_601;
+        } else {
+            return AMF_VIDEO_CONVERTER_COLOR_PROFILE_601;
+        }
+        break;
+    case AVCOL_SPC_BT709:
+        if (color_range == AVCOL_RANGE_JPEG) {
+            return AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709;
+        } else {
+            return AMF_VIDEO_CONVERTER_COLOR_PROFILE_709;
+        }
+        break;
+    case AVCOL_SPC_BT2020_NCL:
+    case AVCOL_SPC_BT2020_CL:
+        if (color_range == AVCOL_RANGE_JPEG) {
+            return AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_2020;
+        } else {
+            return AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020;
+        }
+        break;
+
+    default:
+        return AMF_VIDEO_CONVERTER_COLOR_PROFILE_UNKNOWN;
+    }
+}
+
+int av_amf_display_mastering_meta_to_hdrmeta(const AVMasteringDisplayMetadata *display_meta, AMFHDRMetadata *hdrmeta)
+{
+    if (!display_meta || !hdrmeta)
+        return AVERROR(EINVAL);
+
+    if (display_meta->has_luminance) {
+        const unsigned int luma_den = 10000;
+        hdrmeta->maxMasteringLuminance =
+            (amf_uint32)(luma_den * av_q2d(display_meta->max_luminance));
+        hdrmeta->minMasteringLuminance =
+            FFMIN((amf_uint32)(luma_den * av_q2d(display_meta->min_luminance)), hdrmeta->maxMasteringLuminance);
+    }
+
+    if (display_meta->has_primaries) {
+        const unsigned int chroma_den = 50000;
+        hdrmeta->redPrimary[0] =
+            FFMIN((amf_uint16)(chroma_den * av_q2d(display_meta->display_primaries[0][0])), chroma_den);
+        hdrmeta->redPrimary[1] =
+            FFMIN((amf_uint16)(chroma_den * av_q2d(display_meta->display_primaries[0][1])), chroma_den);
+        hdrmeta->greenPrimary[0] =
+            FFMIN((amf_uint16)(chroma_den * av_q2d(display_meta->display_primaries[1][0])), chroma_den);
+        hdrmeta->greenPrimary[1] =
+            FFMIN((amf_uint16)(chroma_den * av_q2d(display_meta->display_primaries[1][1])), chroma_den);
+        hdrmeta->bluePrimary[0] =
+            FFMIN((amf_uint16)(chroma_den * av_q2d(display_meta->display_primaries[2][0])), chroma_den);
+        hdrmeta->bluePrimary[1] =
+            FFMIN((amf_uint16)(chroma_den * av_q2d(display_meta->display_primaries[2][1])), chroma_den);
+        hdrmeta->whitePoint[0] =
+            FFMIN((amf_uint16)(chroma_den * av_q2d(display_meta->white_point[0])), chroma_den);
+        hdrmeta->whitePoint[1] =
+            FFMIN((amf_uint16)(chroma_den * av_q2d(display_meta->white_point[1])), chroma_den);
+    }
+
+    return 0;
+}
+
+int av_amf_light_metadata_to_hdrmeta(const AVContentLightMetadata *light_meta, AMFHDRMetadata *hdrmeta)
+{
+    if (!light_meta || !hdrmeta)
+        return AVERROR(EINVAL);
+
+    hdrmeta->maxContentLightLevel = (amf_uint16)light_meta->MaxCLL;
+    hdrmeta->maxFrameAverageLightLevel = (amf_uint16)light_meta->MaxFALL;
+
+    return 0;
+}
+
+int av_amf_extract_hdr_metadata(const AVFrame *frame, AMFHDRMetadata *hdrmeta)
+{
+    AVFrameSideData *sidedata;
+    AVContentLightMetadata *content_light = NULL;
+    AVMasteringDisplayMetadata *mastering_display = NULL;
+
+    if (!frame || !hdrmeta)
+        return AVERROR(EINVAL);
+
+    sidedata = av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    if (sidedata) {
+        mastering_display = (AVMasteringDisplayMetadata *)sidedata->data;
+        if (av_amf_display_mastering_meta_to_hdrmeta(mastering_display, hdrmeta) != 0)
+            mastering_display = NULL;
+    }
+
+    sidedata = av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+    if (sidedata) {
+        content_light = (AVContentLightMetadata *)sidedata->data;
+        if (av_amf_light_metadata_to_hdrmeta(content_light, hdrmeta) != 0)
+            content_light = NULL;
+    }
+
+    if (!mastering_display && !content_light)
+        return AVERROR(ENODATA);
+
+    return 0;
+}
+
+int av_amf_attach_hdr_metadata(AVFrame *frame, const AMFHDRMetadata *hdrmeta) {
+    if (!hdrmeta || !frame)
+        return AVERROR(EINVAL);
+
+    AVMasteringDisplayMetadata *mastering =
+        av_mastering_display_metadata_create_side_data(frame);
+    const int chroma_den = 50000;
+    const int luma_den = 10000;
+
+    if (!mastering)
+      return AVERROR(ENOMEM);
+
+    mastering->display_primaries[0][0] =
+        av_make_q(hdrmeta->redPrimary[0], chroma_den);
+    mastering->display_primaries[0][1] =
+        av_make_q(hdrmeta->redPrimary[1], chroma_den);
+
+    mastering->display_primaries[1][0] =
+        av_make_q(hdrmeta->greenPrimary[0], chroma_den);
+    mastering->display_primaries[1][1] =
+        av_make_q(hdrmeta->greenPrimary[1], chroma_den);
+
+    mastering->display_primaries[2][0] =
+        av_make_q(hdrmeta->bluePrimary[0], chroma_den);
+    mastering->display_primaries[2][1] =
+        av_make_q(hdrmeta->bluePrimary[1], chroma_den);
+
+    mastering->white_point[0] = av_make_q(hdrmeta->whitePoint[0], chroma_den);
+    mastering->white_point[1] = av_make_q(hdrmeta->whitePoint[1], chroma_den);
+
+    mastering->max_luminance =
+        av_make_q(hdrmeta->maxMasteringLuminance, luma_den);
+    mastering->min_luminance =
+        av_make_q(hdrmeta->maxMasteringLuminance, luma_den);
+
+    mastering->has_luminance = 1;
+    mastering->has_primaries = 1;
+    if (hdrmeta->maxContentLightLevel) {
+      AVContentLightMetadata *light =
+          av_content_light_metadata_create_side_data(frame);
+
+      if (!light)
+        return AVERROR(ENOMEM);
+
+      light->MaxCLL = hdrmeta->maxContentLightLevel;
+      light->MaxFALL = hdrmeta->maxFrameAverageLightLevel;
+    }
+
+    return 0;
 }
 
 static const enum AVPixelFormat supported_formats[] = {
@@ -145,7 +324,10 @@ static const enum AVPixelFormat supported_formats[] = {
     AV_PIX_FMT_YUV420P,
     AV_PIX_FMT_BGRA,
     AV_PIX_FMT_RGBA,
+    AV_PIX_FMT_BGR0,
     AV_PIX_FMT_P010,
+    AV_PIX_FMT_X2BGR10,
+    AV_PIX_FMT_RGBAF16,
 #if CONFIG_D3D11VA
     AV_PIX_FMT_D3D11,
 #endif
@@ -163,6 +345,8 @@ static const enum AVPixelFormat supported_transfer_formats[] = {
     AV_PIX_FMT_BGRA,
     AV_PIX_FMT_RGBA,
     AV_PIX_FMT_P010,
+    AV_PIX_FMT_X2BGR10,
+    AV_PIX_FMT_RGBAF16,
     AV_PIX_FMT_NONE,
 };
 
@@ -319,6 +503,9 @@ static int amf_transfer_data_from(AVHWFramesContext *ctx, AVFrame *dst,
                                     const AVFrame *src)
 {
     AMFSurface* surface = (AMFSurface*)src->data[0];
+    AVAMFDeviceContext *amf_ctx = ctx->device_ctx->hwctx;
+    const AMFGuid guid = IID_AMFSurface();
+    AMFData  *data;
     AMFPlane *plane;
     uint8_t  *src_data[4];
     int       src_linesize[4];
@@ -331,8 +518,17 @@ static int amf_transfer_data_from(AVHWFramesContext *ctx, AVFrame *dst,
     if (src->hw_frames_ctx->data != (uint8_t *)ctx || dst->format != ctx->sw_format)
         return AVERROR(EINVAL);
 
-    ret = surface->pVtbl->Convert(surface, AMF_MEMORY_HOST);
-    AMF_RETURN_IF_FALSE(ctx, ret == AMF_OK, AVERROR_UNKNOWN, "Convert(amf::AMF_MEMORY_HOST) failed with error %d\n", AVERROR_UNKNOWN);
+    if (surface->pVtbl->GetMemoryType(surface) == AMF_MEMORY_HOST) {
+        surface->pVtbl->Acquire(surface);
+    } else {
+        amf_ctx->lock(amf_ctx->lock_ctx);
+        ret = surface->pVtbl->Duplicate(surface, AMF_MEMORY_HOST, &data);
+        amf_ctx->unlock(amf_ctx->lock_ctx);
+        AMF_RETURN_IF_FALSE(ctx, ret == AMF_OK, AVERROR_UNKNOWN, "Duplicate(AMF_MEMORY_HOST) failed with error %d\n", ret);
+        ret = data->pVtbl->QueryInterface(data, &guid, (void**)&surface);
+        data->pVtbl->Release(data);
+        AMF_RETURN_IF_FALSE(ctx, ret == AMF_OK, AVERROR_UNKNOWN, "QueryInterface(AMFSurface) failed with error %d\n", ret);
+    }
 
     planes = (int)surface->pVtbl->GetPlanesCount(surface);
     av_assert0(planes < FF_ARRAY_ELEMS(src_data));
@@ -345,6 +541,7 @@ static int amf_transfer_data_from(AVHWFramesContext *ctx, AVFrame *dst,
     av_image_copy2(dst->data, dst->linesize,
                    src_data, src_linesize, dst->format,
                    w, h);
+    surface->pVtbl->Release(surface);
     return 0;
 }
 
@@ -352,13 +549,17 @@ static int amf_transfer_data_from(AVHWFramesContext *ctx, AVFrame *dst,
 
 static void amf_device_uninit(AVHWDeviceContext *device_ctx)
 {
-    AVAMFDeviceContext      *amf_ctx = device_ctx->hwctx;
+    AVAMFDeviceContext *amf_ctx = device_ctx->hwctx;
     AMF_RESULT          res = AMF_NOT_INITIALIZED;
     AMFTrace           *trace;
 
     if (amf_ctx->context) {
+        if (amf_ctx->lock)
+            amf_ctx->lock(amf_ctx->lock_ctx);
         amf_ctx->context->pVtbl->Terminate(amf_ctx->context);
         amf_ctx->context->pVtbl->Release(amf_ctx->context);
+        if (amf_ctx->unlock)
+            amf_ctx->unlock(amf_ctx->lock_ctx);
         amf_ctx->context = NULL;
     }
 
@@ -377,44 +578,150 @@ static void amf_device_uninit(AVHWDeviceContext *device_ctx)
         amf_writer_free(amf_ctx->trace_writer);
     }
 
+    if (amf_ctx->lock == amf_lock_default) {
+        ff_mutex_destroy((AVMutex*)amf_ctx->lock_ctx);
+        av_freep(&amf_ctx->lock_ctx);
+        amf_ctx->lock = NULL;
+        amf_ctx->unlock = NULL;
+    }
+
     amf_ctx->version = 0;
+}
+
+enum AMF_MEMORY_TYPE av_amf_get_memory_type(AVAMFDeviceContext *amf_ctx)
+{
+    AMFContext  *context = amf_ctx->context;
+    AMFContext1 *context1 = NULL;
+    AMFGuid guid1 = IID_AMFContext1();
+    void * device = NULL;
+
+#ifdef _WIN32
+    // At the moment used only for DX12.
+    AMFContext2 *context2 = NULL;
+
+    /*
+    Work around the incorrect C Context2 IID in unpatched AMF 1.5.2 headers;
+    mostly pedantic fix as it works as it is in practice.
+    TODO: replace with AMFGuid guid2 = IID_AMFContext2()
+    once AMF 1.5.3 is available to public and marked as required version in ffmpeg.
+    */
+    static const AMFGuid guid2 = {
+        0x726241d3, 0xbd46, 0x4e90,
+        0x99, 0x68, 0x93, 0xe0, 0x7e, 0xa2, 0x98, 0x4d
+    };
+#endif
+
+    if (!amf_ctx)
+        return AMF_MEMORY_UNKNOWN;
+
+#ifdef _WIN32
+    if (AMF_IFACE_CALL(context, QueryInterface, &guid2, (void**)&context2) == AMF_OK)
+    {
+        device = AMF_IFACE_CALL(context2, GetDX12Device, AMF_DX12);
+        AMF_IFACE_CALL(context2, Release);
+
+        if (device)
+            return AMF_MEMORY_DX12;
+    }
+
+    if (AMF_IFACE_CALL(context, GetDX11Device, AMF_DX11_1))
+        return AMF_MEMORY_DX11;
+
+    if (AMF_IFACE_CALL(context, GetDX9Device, AMF_DX9))
+        return AMF_MEMORY_DX9;
+#endif
+
+    if (AMF_IFACE_CALL(context, QueryInterface, &guid1, (void**)&context1) != AMF_OK)
+        return AMF_MEMORY_UNKNOWN;
+
+    device = AMF_IFACE_CALL(context1, GetVulkanDevice);
+    AMF_IFACE_CALL(context1, Release);
+    if (device)
+        return AMF_MEMORY_VULKAN;
+
+    return AMF_MEMORY_UNKNOWN;
 }
 
 static int amf_device_init(AVHWDeviceContext *ctx)
 {
     AVAMFDeviceContext *amf_ctx = ctx->hwctx;
+    AMFContext  *context = amf_ctx->context;
     AMFContext1 *context1 = NULL;
+    AMFGuid guid1 = IID_AMFContext1();
     AMF_RESULT res;
 
 #ifdef _WIN32
-    res = amf_ctx->context->pVtbl->InitDX11(amf_ctx->context, NULL, AMF_DX11_1);
-    if (res == AMF_OK || res == AMF_ALREADY_INITIALIZED) {
-        av_log(ctx, AV_LOG_VERBOSE, "AMF initialisation succeeded via D3D11.\n");
-    } else {
-        res = amf_ctx->context->pVtbl->InitDX9(amf_ctx->context, NULL);
-        if (res == AMF_OK) {
-            av_log(ctx, AV_LOG_VERBOSE, "AMF initialisation succeeded via D3D9.\n");
-        } else {
+    AMFContext2 *context2 = NULL;
+    static const AMFGuid guid2 = {
+        0x726241d3, 0xbd46, 0x4e90,
+        0x99, 0x68, 0x93, 0xe0, 0x7e, 0xa2, 0x98, 0x4d
+    };
 #endif
-            AMFGuid guid = IID_AMFContext1();
-            res = amf_ctx->context->pVtbl->QueryInterface(amf_ctx->context, &guid, (void**)&context1);
-            AMF_RETURN_IF_FALSE(ctx, res == AMF_OK, AVERROR_UNKNOWN, "CreateContext1() failed with error %d\n", res);
 
-            res = context1->pVtbl->InitVulkan(context1, NULL);
-            context1->pVtbl->Release(context1);
-            if (res != AMF_OK && res != AMF_ALREADY_INITIALIZED) {
-                if (res == AMF_NOT_SUPPORTED)
-                    av_log(ctx, AV_LOG_ERROR, "AMF via Vulkan is not supported on the given device.\n");
-                 else
-                    av_log(ctx, AV_LOG_ERROR, "AMF failed to initialise on the given Vulkan device: %d.\n", res);
-                 return AVERROR(ENOSYS);
-            }
-            av_log(ctx, AV_LOG_VERBOSE, "AMF initialisation succeeded via Vulkan.\n");
-#ifdef _WIN32
+    if (!amf_ctx->lock) {
+        amf_ctx->lock_ctx = av_mallocz(sizeof(AVMutex));
+        if (!amf_ctx->lock_ctx) {
+            return AVERROR(ENOMEM);
         }
-     }
+        ff_mutex_init((AVMutex*)amf_ctx->lock_ctx, NULL);
+        amf_ctx->lock   = amf_lock_default;
+        amf_ctx->unlock = amf_unlock_default;
+    }
+
+    if (av_amf_get_memory_type(amf_ctx) != AMF_MEMORY_UNKNOWN) {
+        av_log(ctx, AV_LOG_VERBOSE, "AMF is already initialized, skipping init.\n");
+        return 0;
+    }
+
+#ifdef _WIN32
+    res = AMF_IFACE_CALL(context, InitDX11, NULL, AMF_DX11_1);
+    if (res == AMF_OK) {
+        av_log(ctx, AV_LOG_VERBOSE, "Successfully initialized AMF via D3D11.\n");
+        return 0;
+    }
+
+    res = AMF_IFACE_CALL(context, QueryInterface, &guid2, (void**)&context2);
+    if (res == AMF_OK) {
+        res = AMF_IFACE_CALL(context2, InitDX12, NULL, AMF_DX12);
+        AMF_IFACE_CALL(context2, Release);
+        if (res == AMF_OK) {
+            av_log(ctx, AV_LOG_VERBOSE, "Successfully initialized AMF via D3D12.\n");
+            return 0;
+        }
+    } else {
+        av_log(ctx, AV_LOG_VERBOSE, "QueryInterface(AMFContext2) failed with error %d, trying older D3D APIs...\n", res);
+    }
+
+    res = AMF_IFACE_CALL(context, InitDX9, NULL);
+    if (res == AMF_OK) {
+        av_log(ctx, AV_LOG_VERBOSE, "Successfully initialized AMF via D3D9.\n");
+        return 0;
+    }
+
+    av_log(ctx, AV_LOG_WARNING, "AMF failed to initialize with any of supported versions of DirectX, trying Vulkan instead...\n");
 #endif
-     return 0;
+
+    res = AMF_IFACE_CALL(context, QueryInterface, &guid1, (void**)&context1);
+    if (res != AMF_OK) {
+        av_log(ctx, AV_LOG_ERROR, "QueryInterface(AMFContext1) failed with error %d\n", res);
+        return AVERROR_UNKNOWN;
+    }
+
+    res = AMF_IFACE_CALL(context1, InitVulkan, NULL);
+    AMF_IFACE_CALL(context1, Release);
+
+    if (res == AMF_OK) {
+        av_log(ctx, AV_LOG_VERBOSE, "Successfully initialized AMF via Vulkan.\n");
+    } else {
+        if (res == AMF_NOT_SUPPORTED)
+            av_log(ctx, AV_LOG_ERROR, "AMF via Vulkan is not supported on the given device.\n");
+        else
+            av_log(ctx, AV_LOG_ERROR, "Failed to initialize AMF via Vulkan, error %d\n", res);
+
+        return AVERROR(ENOSYS);
+    }
+
+    return 0;
 }
 
 static int amf_load_library(AVAMFDeviceContext* amf_ctx,  void* avcl)
@@ -433,8 +740,10 @@ static int amf_load_library(AVAMFDeviceContext* amf_ctx,  void* avcl)
     version_fun = (AMFQueryVersion_Fn)dlsym(amf_ctx->library, AMF_QUERY_VERSION_FUNCTION_NAME);
     AMF_RETURN_IF_FALSE(avcl, version_fun != NULL, AVERROR_UNKNOWN, "DLL %s failed to find function %s\n", AMF_DLL_NAMEA, AMF_QUERY_VERSION_FUNCTION_NAME);
 
-    res = version_fun(&amf_ctx->version);
+    amf_uint64 version;
+    res = version_fun(&version);
     AMF_RETURN_IF_FALSE(avcl, res == AMF_OK, AVERROR_UNKNOWN, "%s failed with error %d\n", AMF_QUERY_VERSION_FUNCTION_NAME, res);
+    amf_ctx->version = version;
     res = init_fun(AMF_FULL_VERSION, &amf_ctx->factory);
     AMF_RETURN_IF_FALSE(avcl, res == AMF_OK, AVERROR_UNKNOWN, "%s failed with error %d\n", AMF_INIT_FUNCTION_NAME, res);
     return 0;
@@ -496,8 +805,10 @@ static int amf_device_create(AVHWDeviceContext *device_ctx,
 
 
         ret = ctx->factory->pVtbl->CreateContext(ctx->factory, &ctx->context);
-        if (ret == AMF_OK)
+        if (ret == AMF_OK) {
+            AMF_ASSIGN_PROPERTY_INT64(ret, ctx->context, L"DeviceSurfaceCacheSize", 50 );
             return 0;
+        }
         av_log(device_ctx, AV_LOG_ERROR, "CreateContext() failed with error %d.\n", ret);
     }
     amf_device_uninit(device_ctx);
@@ -565,6 +876,7 @@ static int amf_init_from_d3d11_device(AVAMFDeviceContext* amf_ctx, AVHWDeviceCon
         return AVERROR(ENODEV);
     }
     av_log(child_device_ctx, AV_LOG_INFO, "AMF via D3D11.\n");
+    hwctx->BindFlags |= D3D11_BIND_SHADER_RESOURCE;
     return 0;
 }
 #endif
@@ -592,12 +904,154 @@ static int amf_init_from_d3d12_device(AVAMFDeviceContext* amf_ctx, AVHWDeviceCon
 }
 #endif
 
+#if CONFIG_VULKAN
+static int amf_vk_ext_enabled(const char * const *exts, int nb_exts, const char *name)
+{
+    for (int i = 0; i < nb_exts; i++)
+        if (!strcmp(exts[i], name))
+            return 1;
+    return 0;
+}
+
+// AMF loads vkGetPhysicalDeviceProperties2KHR and the VK_KHR_swapchain entry points (swapchain depends on VK_KHR_surface).
+static void amf_vulkan_log_missing_exts(AVHWDeviceContext *child_device_ctx, const AVVulkanDeviceContext *hwctx)
+{
+    static const struct {
+        const char *name;
+        int dev;
+    } required_exts[] = {
+        { VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, 0 },
+        { VK_KHR_SURFACE_EXTENSION_NAME,                          0 },
+        { VK_KHR_SWAPCHAIN_EXTENSION_NAME,                        1 },
+    };
+    int missing = 0;
+
+    for (int i = 0; i < FF_ARRAY_ELEMS(required_exts); i++) {
+        int enabled = required_exts[i].dev ?
+            amf_vk_ext_enabled(hwctx->enabled_dev_extensions,  hwctx->nb_enabled_dev_extensions,  required_exts[i].name) :
+            amf_vk_ext_enabled(hwctx->enabled_inst_extensions, hwctx->nb_enabled_inst_extensions, required_exts[i].name);
+        if (!enabled) {
+            av_log(child_device_ctx, AV_LOG_ERROR, "Vulkan %s extension %s is not enabled.\n",
+                   required_exts[i].dev ? "device" : "instance", required_exts[i].name);
+            missing = 1;
+        }
+    }
+
+    if (missing)
+        av_log(child_device_ctx, AV_LOG_ERROR, "AMF requires them, create the Vulkan device with instance_extensions="
+               VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME "+" VK_KHR_SURFACE_EXTENSION_NAME
+               ",device_extensions=" VK_KHR_SWAPCHAIN_EXTENSION_NAME ".\n");
+}
+
+#if FF_API_VULKAN_SYNC_QUEUES
+// qf may list a family more than once and in any order. Queues are walked once each, in ascending family and
+// queue index order, so that queue locks shared with other users are always taken in the same order.
+static int amf_vk_nb_families(const AVVulkanDeviceContext *hwctx)
+{
+    int nb = 0;
+    for (int i = 0; i < hwctx->nb_qf; i++)
+        nb = FFMAX(nb, hwctx->qf[i].idx + 1);
+    return nb;
+}
+
+static int amf_vk_family_queues(const AVVulkanDeviceContext *hwctx, int family)
+{
+    int num = 0;
+    for (int i = 0; i < hwctx->nb_qf; i++)
+        if (hwctx->qf[i].idx == family)
+            num = FFMAX(num, hwctx->qf[i].num);
+    return num;
+}
+
+// AMF submits to the queues of the Vulkan device it was derived from, so its lock takes all of them.
+// The queue callbacks must allow holding several queue locks at once and need not be recursive, so no FFmpeg
+// Vulkan work may be submitted on this thread while they are held.
+static void amf_lock_vulkan(void *opaque)
+{
+    AVHWDeviceContext *vk_ctx = opaque;
+    AVVulkanDeviceContext *hwctx = vk_ctx->hwctx;
+    int nb_families = amf_vk_nb_families(hwctx);
+
+FF_DISABLE_DEPRECATION_WARNINGS
+    for (int i = 0; i < nb_families; i++) {
+        int nb_queues = amf_vk_family_queues(hwctx, i);
+        for (int j = 0; j < nb_queues; j++)
+            hwctx->lock_queue(vk_ctx, i, j);
+    }
+FF_ENABLE_DEPRECATION_WARNINGS
+}
+
+static void amf_unlock_vulkan(void *opaque)
+{
+    AVHWDeviceContext *vk_ctx = opaque;
+    AVVulkanDeviceContext *hwctx = vk_ctx->hwctx;
+    int nb_families = amf_vk_nb_families(hwctx);
+
+FF_DISABLE_DEPRECATION_WARNINGS
+    for (int i = 0; i < nb_families; i++) {
+        int nb_queues = amf_vk_family_queues(hwctx, i);
+        for (int j = 0; j < nb_queues; j++)
+            hwctx->unlock_queue(vk_ctx, i, j);
+    }
+FF_ENABLE_DEPRECATION_WARNINGS
+}
+#endif
+
+static int amf_init_from_vulkan_device(AMFDevicePriv *priv, AVHWDeviceContext *child_device_ctx)
+{
+    AVVulkanDeviceContext *hwctx = child_device_ctx->hwctx;
+    AMFVulkanDevice *vk_dev = &priv->vk_dev;
+    AMFContext1 *context1 = NULL;
+    AMFGuid guid = IID_AMFContext1();
+    AMF_RESULT res;
+
+    res = AMF_IFACE_CALL(priv->p.context, QueryInterface, &guid, (void**)&context1);
+    AMF_RETURN_IF_FALSE(child_device_ctx, res == AMF_OK, AVERROR_UNKNOWN, "QueryInterface(AMFContext1) failed with error %d\n", res);
+
+    vk_dev->cbSizeof        = sizeof(*vk_dev);
+    vk_dev->pNext           = NULL;
+    vk_dev->hInstance       = hwctx->inst;
+    vk_dev->hPhysicalDevice = hwctx->phys_dev;
+    vk_dev->hDevice         = hwctx->act_dev;
+
+    AMF_ASSIGN_PROPERTY_BOOL(res, context1, AMF_CONTEXT_VULKAN_USE_TIMELINE_SEMAPHORES, 1);
+    if (res != AMF_OK)
+        av_log(child_device_ctx, AV_LOG_WARNING, "Failed to enable Vulkan timeline semaphores on the AMF context: %d.\n", res);
+
+#if FF_API_VULKAN_SYNC_QUEUES
+    priv->p.lock     = amf_lock_vulkan;
+    priv->p.unlock   = amf_unlock_vulkan;
+    priv->p.lock_ctx = child_device_ctx;
+#endif
+    if (priv->p.lock)
+        priv->p.lock(priv->p.lock_ctx);
+    res = AMF_IFACE_CALL(context1, InitVulkan, vk_dev);
+    if (priv->p.unlock)
+        priv->p.unlock(priv->p.lock_ctx);
+    AMF_IFACE_CALL(context1, Release);
+    if (res != AMF_OK && res != AMF_ALREADY_INITIALIZED) {
+        if (res == AMF_NOT_SUPPORTED)
+            av_log(child_device_ctx, AV_LOG_ERROR, "AMF via Vulkan is not supported on the given device.\n");
+        else
+            av_log(child_device_ctx, AV_LOG_ERROR, "AMF failed to initialise on the given Vulkan device: %d.\n", res);
+
+        amf_vulkan_log_missing_exts(child_device_ctx, hwctx);
+        if (hwctx->queue_flags)
+            av_log(child_device_ctx, AV_LOG_ERROR, "The Vulkan queues were created with flags 0x%x (e.g. internally "
+                   "synchronized queues), which some AMF runtimes cannot use.\n", hwctx->queue_flags);
+
+        return AVERROR(ENODEV);
+    }
+    av_log(child_device_ctx, AV_LOG_INFO, "AMF via Vulkan.\n");
+    return 0;
+}
+#endif
 
 static int amf_device_derive(AVHWDeviceContext *device_ctx,
                               AVHWDeviceContext *child_device_ctx, AVDictionary *opts,
                               int flags)
 {
-#if CONFIG_DXVA2 || CONFIG_D3D11VA
+#if CONFIG_DXVA2 || CONFIG_D3D11VA || CONFIG_D3D12VA
     AVAMFDeviceContext        *amf_ctx = device_ctx->hwctx;
 #endif
     int ret;
@@ -607,40 +1061,197 @@ static int amf_device_derive(AVHWDeviceContext *device_ctx,
         return ret;
 
     switch (child_device_ctx->type) {
-
 #if CONFIG_DXVA2
-    case AV_HWDEVICE_TYPE_DXVA2: {
-            return amf_init_from_dxva2_device(amf_ctx, child_device_ctx);
-        }
-        break;
+    case AV_HWDEVICE_TYPE_DXVA2:
+        return amf_init_from_dxva2_device(amf_ctx, child_device_ctx);
 #endif
-
 #if CONFIG_D3D11VA
-    case AV_HWDEVICE_TYPE_D3D11VA: {
-            return amf_init_from_d3d11_device(amf_ctx, child_device_ctx);
-        }
-        break;
+    case AV_HWDEVICE_TYPE_D3D11VA:
+        return amf_init_from_d3d11_device(amf_ctx, child_device_ctx);
 #endif
 #if CONFIG_D3D12VA
-    case AV_HWDEVICE_TYPE_D3D12VA: {
-            return amf_init_from_d3d12_device(amf_ctx, child_device_ctx);
-        }
-        break;
+    case AV_HWDEVICE_TYPE_D3D12VA:
+        return amf_init_from_d3d12_device(amf_ctx, child_device_ctx);
 #endif
-    default: {
-            av_log(child_device_ctx, AV_LOG_ERROR, "AMF initialisation from a %s device is not supported.\n",
-                av_hwdevice_get_type_name(child_device_ctx->type));
-            return AVERROR(ENOSYS);
-        }
+#if CONFIG_VULKAN
+    case AV_HWDEVICE_TYPE_VULKAN:
+        return amf_init_from_vulkan_device(device_ctx->hwctx, child_device_ctx);
+#endif
+    default:
+        av_log(child_device_ctx, AV_LOG_ERROR, "AMF initialisation from a %s device is not supported.\n",
+               av_hwdevice_get_type_name(child_device_ctx->type));
+        return AVERROR(ENOSYS);
     }
+}
+
+static void amf_unmap_frame(AVHWFramesContext *ctx, HWMapDescriptor *hwmap)
+{
+    AVAMFDeviceContext *amf_ctx = ctx->device_ctx->hwctx;
+    AMFSurface1 *surface1 = hwmap->priv;
+    amf_ctx->lock(amf_ctx->lock_ctx);
+    AMF_IFACE_CALL(surface1, Unmap);
+    amf_ctx->unlock(amf_ctx->lock_ctx);
+    AMF_IFACE_CALL(surface1, Release);
+}
+
+#if CONFIG_D3D11VA
+static int amf_same_d3d11_device(ID3D11Device *a, ID3D11Device *b)
+{
+    static const GUID iid_unknown = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    IUnknown *unk_a, *unk_b;
+    int same;
+
+    if (a == b)
+        return 1;
+    if (!a || !b)
+        return 0;
+    if (FAILED(a->lpVtbl->QueryInterface(a, &iid_unknown, (void **)&unk_a)))
+        return 0;
+    if (FAILED(b->lpVtbl->QueryInterface(b, &iid_unknown, (void **)&unk_b))) {
+        unk_a->lpVtbl->Release(unk_a);
+        return 0;
+    }
+    same = unk_a == unk_b;
+    unk_a->lpVtbl->Release(unk_a);
+    unk_b->lpVtbl->Release(unk_b);
+    return same;
+}
+
+static int amf_map_to_d3d11(AVHWFramesContext *ctx, AVFrame *dst, const AVFrame *src)
+{
+    AVAMFDeviceContext *amf_ctx = ctx->device_ctx->hwctx;
+    AVHWFramesContext *dst_fc;
+    AVD3D11VADeviceContext *d3d11_ctx;
+    AMFSurface *surface = (AMFSurface *)src->data[0];
+    D3D11_TEXTURE2D_DESC desc;
+    ID3D11Texture2D *texture;
+    AMFPlane *plane;
+    int ret;
+
+    AMF_RETURN_IF_FALSE(ctx, surface, AVERROR(EINVAL), "Source surface is null\n");
+    if (!dst->hw_frames_ctx)
+        return AVERROR(EINVAL);
+    dst_fc    = (AVHWFramesContext *)dst->hw_frames_ctx->data;
+    if (dst_fc->device_ctx->type != AV_HWDEVICE_TYPE_D3D11VA)
+        return AVERROR(ENOSYS);
+    d3d11_ctx = dst_fc->device_ctx->hwctx;
+    if (dst_fc->sw_format != ctx->sw_format ||
+        dst_fc->width != ctx->width || dst_fc->height != ctx->height)
+        return AVERROR(ENOSYS);
+    if (!amf_same_d3d11_device(AMF_IFACE_CALL(amf_ctx->context, GetDX11Device, AMF_DX11_0),
+                               d3d11_ctx->device)) {
+        av_log(ctx, AV_LOG_DEBUG, "The AMF context does not use the D3D11 device of the target frames.\n");
+        return AVERROR(ENOSYS);
+    }
+    if (AMF_IFACE_CALL(surface, GetMemoryType) != AMF_MEMORY_DX11)
+        return AVERROR(ENOSYS);
+
+    plane = AMF_IFACE_CALL(surface, GetPlaneAt, 0);
+    AMF_RETURN_IF_FALSE(ctx, plane, AVERROR(EINVAL), "Surface has no plane\n");
+    texture = plane->pVtbl->GetNative(plane);
+    AMF_RETURN_IF_FALSE(ctx, texture, AVERROR(EINVAL), "Surface has no D3D11 texture\n");
+    for (int i = 1; i < AMF_IFACE_CALL(surface, GetPlanesCount); i++) {
+        plane = AMF_IFACE_CALL(surface, GetPlaneAt, i);
+        if (!plane || plane->pVtbl->GetNative(plane) != texture)
+            return AVERROR(ENOSYS);
+    }
+    texture->lpVtbl->GetDesc(texture, &desc);
+    if (desc.ArraySize > 1 ||
+        desc.Width != dst_fc->width || desc.Height != dst_fc->height)
+        return AVERROR(ENOSYS);
+
+    ret = ff_hwframe_map_create(dst->hw_frames_ctx, dst, src, NULL, NULL);
+    if (ret < 0)
+        return ret;
+
+    dst->data[0] = (uint8_t *)texture;
+    dst->data[1] = 0;
+    dst->width   = src->width;
+    dst->height  = src->height;
     return 0;
+}
+#endif
+
+static int amf_map_frame(AVHWFramesContext *device_ctx, AVFrame *dst, const AVFrame *src, int flags)
+{
+    AVAMFDeviceContext *amf_ctx = device_ctx->device_ctx->hwctx;
+    AMFSurface *surface = (AMFSurface *)src->data[0];
+    AMFSurface1 *surface1 = NULL;
+    size_t *linesizes = NULL;
+    uint8_t **map = NULL;
+    int amf_mem_flags = AMF_MEMORY_CPU_NONE;
+    const AMFGuid guid = IID_AMFSurface1();
+    AMF_RESULT res = AMF_FAIL;
+    size_t plane_count = 0;
+    int ret = -1;
+
+#if CONFIG_D3D11VA
+    if (dst->format == AV_PIX_FMT_D3D11)
+        return amf_map_to_d3d11(device_ctx, dst, src);
+#endif
+    if (dst->format != AV_PIX_FMT_NONE &&
+        av_pix_fmt_desc_get(dst->format)->flags & AV_PIX_FMT_FLAG_HWACCEL)
+        return AVERROR(ENOSYS);
+
+    AMF_RETURN_IF_FALSE(device_ctx, surface != NULL, AVERROR(EINVAL) , "Source surface is null");
+
+    res = AMF_IFACE_CALL(surface, QueryInterface, &guid, (void**)&surface1);
+    AMF_RETURN_IF_FALSE(device_ctx, res == AMF_OK, AVERROR_UNKNOWN, "QueryInterface(AMFSurface1) failed with error %d\n", res);
+
+    if (flags & AV_HWFRAME_MAP_READ)
+        amf_mem_flags |= AMF_MEMORY_CPU_READ;
+
+    if (flags & AV_HWFRAME_MAP_WRITE)
+        amf_mem_flags |= AMF_MEMORY_CPU_WRITE;
+
+    plane_count = AMF_IFACE_CALL(surface, GetPlanesCount);
+    linesizes = av_malloc_array(sizeof(size_t), plane_count);
+    AMF_GOTO_FAIL_IF_FALSE(device_ctx, linesizes, AVERROR(ENOMEM), "Unable to allocate line sizes array\n");
+
+    map = av_malloc_array(sizeof(uint8_t *), plane_count);
+    AMF_GOTO_FAIL_IF_FALSE(device_ctx, map, AVERROR(ENOMEM), "Unable to allocate mapping buffer\n");
+
+    dst->format = av_amf_to_av_format(AMF_IFACE_CALL(surface, GetFormat));
+
+    amf_ctx->lock(amf_ctx->lock_ctx);
+    res = AMF_IFACE_CALL(surface1, Map, amf_mem_flags, plane_count, linesizes, (void**)map);
+    amf_ctx->unlock(amf_ctx->lock_ctx);
+    AMF_GOTO_FAIL_IF_FALSE(device_ctx, res == AMF_OK, AVERROR_UNKNOWN, "AMFSurface1->Map() failed with error %d\n", res);
+
+    ret = ff_hwframe_map_create(src->hw_frames_ctx, dst, src, &amf_unmap_frame, surface1);
+    AMF_GOTO_FAIL_IF_FALSE(device_ctx, ret >= 0, ret, "ff_hwframe_map_create failed with error %d\n", ret);
+
+    dst->width  = src->width;
+    dst->height = src->height;
+    av_frame_copy_props(dst, src);
+
+    // The dst frame is no longer a hardware frame, from the perspective of any dst frame consumer.
+    av_buffer_unref(&dst->hw_frames_ctx);
+
+    for (int plane = 0; plane < plane_count; ++plane)
+    {
+        dst->data[plane] = map[plane];
+        dst->linesize[plane] = linesizes[plane];
+    }
+
+fail:
+    if (map)
+        av_free(map);
+
+    if (linesizes)
+        av_free(linesizes);
+
+    if (ret < 0 && surface1 != NULL)
+        AMF_IFACE_CALL(surface1, Release);
+
+    return ret;
 }
 
 const HWContextType ff_hwcontext_type_amf = {
     .type                 = AV_HWDEVICE_TYPE_AMF,
     .name                 = "AMF",
 
-    .device_hwctx_size    = sizeof(AVAMFDeviceContext),
+    .device_hwctx_size    = sizeof(AMFDevicePriv),
     .frames_hwctx_size    = sizeof(AMFFramesContext),
 
     .device_create        = amf_device_create,
@@ -653,6 +1264,7 @@ const HWContextType ff_hwcontext_type_amf = {
     .transfer_get_formats = amf_transfer_get_formats,
     .transfer_data_to     = amf_transfer_data_to,
     .transfer_data_from   = amf_transfer_data_from,
+    .map_from             = amf_map_frame,
 
     .pix_fmts             = (const enum AVPixelFormat[]){ AV_PIX_FMT_AMF_SURFACE, AV_PIX_FMT_NONE },
 };

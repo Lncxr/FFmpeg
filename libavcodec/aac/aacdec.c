@@ -62,6 +62,7 @@
 #include "libavutil/opt.h"
 #include "libavutil/tx.h"
 #include "libavutil/version.h"
+#include "libavutil/refstruct.h"
 
 /*
  * supported tools
@@ -149,6 +150,8 @@ static av_cold int che_configure(AACDecContext *ac,
             int ret = ac->proc.sbr_ctx_alloc_init(ac, &ac->che[type][id], type);
             if (ret < 0)
                 return ret;
+            ac->che[type][id]->ch[0].output = ac->che[type][id]->ch[0].ret_buf;
+            ac->che[type][id]->ch[1].output = ac->che[type][id]->ch[1].ret_buf;
         }
         if (type != TYPE_CCE) {
             if (*channels >= MAX_CHANNELS - (type == TYPE_CPE || (type == TYPE_SCE && ac->oc[1].m4ac.ps == 1))) {
@@ -163,6 +166,12 @@ static av_cold int che_configure(AACDecContext *ac,
         }
     } else {
         if (ac->che[type][id]) {
+            for (int i = 0; i < FF_ARRAY_ELEMS(ac->tag_che_map); i++) {
+                for (int j = 0; j < MAX_ELEM_ID; j++) {
+                    if (ac->tag_che_map[i][j] == ac->che[type][id])
+                        ac->tag_che_map[i][j] = NULL;
+                }
+            }
             ac->proc.sbr_ctx_close(ac->che[type][id]);
         }
         av_freep(&ac->che[type][id]);
@@ -395,8 +404,8 @@ static uint64_t sniff_channel_order(uint8_t (*layout_map)[3], int tags)
         FFSWAP(struct elem_to_channel, e2c_vec[6], e2c_vec[4]);   // FLc & FRc fifth (final), SiL & SiR seventh
         FFSWAP(struct elem_to_channel, e2c_vec[7], e2c_vec[6]);   // LFE2 seventh (final), SiL & SiR eight (final)
         FFSWAP(struct elem_to_channel, e2c_vec[9], e2c_vec[8]);   // TpFL & TpFR ninth (final), TFC tenth (final)
-        FFSWAP(struct elem_to_channel, e2c_vec[11], e2c_vec[10]); // TC eleventh (final), TpSiL & TpSiR twelth
-        FFSWAP(struct elem_to_channel, e2c_vec[12], e2c_vec[11]); // TpBL & TpBR twelth (final), TpSiL & TpSiR thirteenth (final)
+        FFSWAP(struct elem_to_channel, e2c_vec[11], e2c_vec[10]); // TC eleventh (final), TpSiL & TpSiR twelfth
+        FFSWAP(struct elem_to_channel, e2c_vec[12], e2c_vec[11]); // TpBL & TpBR twelfth (final), TpSiL & TpSiR thirteenth (final)
     } else {
         // For everything else, utilize the AV channel position define as a
         // stable sort.
@@ -421,6 +430,26 @@ static uint64_t sniff_channel_order(uint8_t (*layout_map)[3], int tags)
     return layout;
 }
 
+static void copy_oc(OutputConfiguration *dst, OutputConfiguration *src)
+{
+    int i;
+
+    for (i = 0; i < src->usac.nb_elems; i++) {
+        AACUsacElemConfig *src_e = &src->usac.elems[i];
+        AACUsacElemConfig *dst_e = &dst->usac.elems[i];
+        /* dst_e->ext.pl_buf is guaranteed to be set to src_e->ext.pl_buf
+         * upon this function's return */
+        av_refstruct_replace(&dst_e->ext.pl_buf, src_e->ext.pl_buf);
+    }
+
+    /* Unref all additional buffers to close leaks */
+    for (; i < dst->usac.nb_elems; i++)
+        av_refstruct_unref(&dst->usac.elems[i].ext.pl_buf);
+
+    /* Set all other properties */
+    *dst = *src;
+}
+
 /**
  * Save current output configuration if and only if it has been locked.
  */
@@ -429,7 +458,7 @@ static int push_output_configuration(AACDecContext *ac)
     int pushed = 0;
 
     if (ac->oc[1].status == OC_LOCKED || ac->oc[0].status == OC_NONE) {
-        ac->oc[0] = ac->oc[1];
+        copy_oc(&ac->oc[0], &ac->oc[1]);
         pushed = 1;
     }
     ac->oc[1].status = OC_NONE;
@@ -443,8 +472,8 @@ static int push_output_configuration(AACDecContext *ac)
 static void pop_output_configuration(AACDecContext *ac)
 {
     if (ac->oc[1].status != OC_LOCKED && ac->oc[0].status != OC_NONE) {
-        ac->oc[1] = ac->oc[0];
-        ac->avctx->ch_layout = ac->oc[1].ch_layout;
+        copy_oc(&ac->oc[1], &ac->oc[0]);
+
         ff_aac_output_configure(ac, ac->oc[1].layout_map, ac->oc[1].layout_map_tags,
                                 ac->oc[1].status, 0);
     }
@@ -465,6 +494,9 @@ int ff_aac_output_configure(AACDecContext *ac,
     uint64_t layout = 0;
     uint8_t id_map[TYPE_END][MAX_ELEM_ID] = {{ 0 }};
     uint8_t type_counts[TYPE_END] = { 0 };
+
+    if (get_new_frame && !ac->frame)
+        return AVERROR_INVALIDDATA;
 
     if (ac->oc[1].layout_map != layout_map) {
         memcpy(ac->oc[1].layout_map, layout_map, tags * sizeof(layout_map[0]));
@@ -534,6 +566,7 @@ static av_cold void flush(AVCodecContext *avctx)
                 for (j = 0; j <= 1; j++) {
                     memset(che->ch[j].saved, 0, sizeof(che->ch[j].saved));
                 }
+                ac->proc.sbr_ctx_reset(ac, che);
             }
         }
     }
@@ -541,6 +574,14 @@ static av_cold void flush(AVCodecContext *avctx)
 #if CONFIG_AAC_DECODER
     ff_aac_usac_reset_state(ac, &ac->oc[1]);
 #endif
+
+    avcodec_free_context(&ac->sbr_probe);
+    av_frame_unref(ac->held);
+    av_buffer_unref(&ac->pending_config);
+    ac->held_consumed = 0;
+    ac->held_delay = 0;
+    ac->fill_skip = ac->held_fill_skip = 0;
+    ac->started    = 1;
 }
 
 /**
@@ -645,6 +686,7 @@ ChannelElement *ff_aac_get_che(AACDecContext *ac, int type, int elem_id)
             ac->tags_mapped++;
             return ac->tag_che_map[type][elem_id] = ac->che[type][elem_id];
         }
+        av_fallthrough;
     case 13:
         if (ac->tags_mapped > 3 && ((type == TYPE_CPE && elem_id < 8) ||
                                     (type == TYPE_SCE && elem_id < 6) ||
@@ -652,17 +694,20 @@ ChannelElement *ff_aac_get_che(AACDecContext *ac, int type, int elem_id)
             ac->tags_mapped++;
             return ac->tag_che_map[type][elem_id] = ac->che[type][elem_id];
         }
+        av_fallthrough;
     case 12:
     case 7:
         if (ac->tags_mapped == 3 && type == TYPE_CPE) {
             ac->tags_mapped++;
             return ac->tag_che_map[TYPE_CPE][elem_id] = ac->che[TYPE_CPE][2];
         }
+        av_fallthrough;
     case 11:
         if (ac->tags_mapped == 3 && type == TYPE_SCE) {
             ac->tags_mapped++;
             return ac->tag_che_map[TYPE_SCE][elem_id] = ac->che[TYPE_SCE][1];
         }
+        av_fallthrough;
     case 6:
         /* Some streams incorrectly code 5.1 audio as
          * SCE[0] CPE[0] CPE[1] SCE[1]
@@ -680,11 +725,13 @@ ChannelElement *ff_aac_get_che(AACDecContext *ac, int type, int elem_id)
             ac->tags_mapped++;
             return ac->tag_che_map[type][elem_id] = ac->che[TYPE_LFE][0];
         }
+        av_fallthrough;
     case 5:
         if (ac->tags_mapped == 2 && type == TYPE_CPE) {
             ac->tags_mapped++;
             return ac->tag_che_map[TYPE_CPE][elem_id] = ac->che[TYPE_CPE][1];
         }
+        av_fallthrough;
     case 4:
         /* Some streams incorrectly code 4.0 audio as
          * SCE[0] CPE[0] LFE[0]
@@ -708,6 +755,7 @@ ChannelElement *ff_aac_get_che(AACDecContext *ac, int type, int elem_id)
             ac->tags_mapped++;
             return ac->tag_che_map[TYPE_SCE][elem_id] = ac->che[TYPE_SCE][1];
         }
+        av_fallthrough;
     case 3:
     case 2:
         if (ac->tags_mapped == (ac->oc[1].m4ac.chan_config != 2) &&
@@ -719,11 +767,13 @@ ChannelElement *ff_aac_get_che(AACDecContext *ac, int type, int elem_id)
             ac->tags_mapped++;
             return ac->tag_che_map[TYPE_SCE][elem_id] = ac->che[TYPE_SCE][1];
         }
+        av_fallthrough;
     case 1:
         if (!ac->tags_mapped && type == TYPE_SCE) {
             ac->tags_mapped++;
             return ac->tag_che_map[TYPE_SCE][elem_id] = ac->che[TYPE_SCE][0];
         }
+        av_fallthrough;
     default:
         return NULL;
     }
@@ -791,8 +841,8 @@ static int decode_pce(AVCodecContext *avctx, MPEG4AudioConfig *m4ac,
     sampling_index = get_bits(gb, 4);
     if (m4ac->sampling_index != sampling_index)
         av_log(avctx, AV_LOG_WARNING,
-               "Sample rate index in program config element does not "
-               "match the sample rate index configured by the container.\n");
+               "Sample rate index (%d) in program config element does not "
+               "match the sample rate index (%d) configured by the container.\n", sampling_index, m4ac->sampling_index);
 
     num_front       = get_bits(gb, 4);
     num_side        = get_bits(gb, 4);
@@ -835,6 +885,91 @@ static int decode_pce(AVCodecContext *avctx, MPEG4AudioConfig *m4ac,
         av_log(avctx, AV_LOG_ERROR, "decode_pce: " overread_err);
         return AVERROR_INVALIDDATA;
     }
+
+    // Height extension
+    int height_ext = 0;
+    if (comment_len >= 16 + (num_front * 2 + num_side * 2 + num_back * 2))
+        height_ext = show_bits(gb, 8) == 0xAC;
+    if (height_ext) {
+        uint8_t height_map[4 /* ChannelPosition */][16 /* Channel */]; // 0 == base, 1 == top, 2 == bottom.
+        uint8_t tag[6 /* ChannelPosition */ ][16 /* Channel */][3];
+        int i, invalid = 0, height_tags = 0;
+
+        skip_bits(gb, 8);
+
+        // Read height extension bits to height_map, which define which layer each element belongs to.
+        // Also make a copy of layout_map that will then be used to rearrange it.
+        for (i = 0; i < num_front; i++) {
+            int height = get_bits(gb, 2);
+            invalid |= height > 2;
+            height_map [AAC_CHANNEL_FRONT][i] = height;
+            memcpy(&tag[AAC_CHANNEL_FRONT][i], layout_map + height_tags, sizeof(*layout_map));
+            height_tags++;
+        }
+        for (i = 0; i < num_side; i++) {
+            int height = get_bits(gb, 2);
+            invalid |= height > 2;
+            height_map [AAC_CHANNEL_SIDE][i] = height;
+            memcpy(&tag[AAC_CHANNEL_SIDE][i], layout_map + height_tags, sizeof(*layout_map));
+            height_tags++;
+        }
+        for (i = 0; i < num_back; i++) {
+            int height = get_bits(gb, 2);
+            invalid |= height > 2;
+            height_map [AAC_CHANNEL_BACK][i] = height;
+            memcpy(&tag[AAC_CHANNEL_BACK][i], layout_map + height_tags, sizeof(*layout_map));
+            height_tags++;
+        }
+        for (i = 0; i < num_lfe; i++) {
+            memcpy(&tag[AAC_CHANNEL_LFE][i], layout_map + height_tags, sizeof(*layout_map));
+            height_tags++;
+        }
+        for (i = 0; i < num_cc; i++) {
+            memcpy(&tag[AAC_CHANNEL_CC][i], layout_map + height_tags, sizeof(*layout_map));
+            height_tags++;
+        }
+        av_assert0(height_tags == tags);
+
+        if (!invalid) {
+            height_tags = 0;
+            // For each height layer, check that an element belongs to it and copy it back to layout_map.
+            // We need to take into account LFE and CC elements that may be present.
+            for (i = 0; i < 3; i++) {
+                for (int j = 0; j < num_front; j++) {
+                    if (height_map[AAC_CHANNEL_FRONT][j] == i) {
+                        memcpy(layout_map + height_tags, &tag[AAC_CHANNEL_FRONT][j], sizeof(*layout_map));
+                        height_tags++;
+                    }
+                }
+                for (int j = 0; j < num_side; j++) {
+                    if (height_map[AAC_CHANNEL_SIDE][j] == i) {
+                        memcpy(layout_map + height_tags, &tag[AAC_CHANNEL_SIDE][j], sizeof(*layout_map));
+                        height_tags++;
+                    }
+                }
+                for (int j = 0; j < num_back; j++) {
+                    if (height_map[AAC_CHANNEL_BACK][j] == i) {
+                        memcpy(layout_map + height_tags, &tag[AAC_CHANNEL_BACK][j], sizeof(*layout_map));
+                        height_tags++;
+                    }
+                }
+                if (i == 0) { // Base height, copy LFE and CC elements before moving to Top and Bottom
+                    for (int j = 0; j < num_lfe; j++) {
+                        memcpy(layout_map + height_tags, &tag[AAC_CHANNEL_LFE][j], sizeof(*layout_map));
+                        height_tags++;
+                    }
+                    for (int j = 0; j < num_cc; j++) {
+                        memcpy(layout_map + height_tags, &tag[AAC_CHANNEL_CC][j], sizeof(*layout_map));
+                        height_tags++;
+                    }
+                }
+            }
+            av_assert0(height_tags == tags);
+        }
+
+        comment_len -= 8 + (num_front * 2 + num_side * 2 + num_back * 2);
+    }
+
     skip_bits_long(gb, comment_len);
     return tags;
 }
@@ -850,20 +985,15 @@ static int decode_pce(AVCodecContext *avctx, MPEG4AudioConfig *m4ac,
 static int decode_ga_specific_config(AACDecContext *ac, AVCodecContext *avctx,
                                      GetBitContext *gb,
                                      int get_bit_alignment,
-                                     MPEG4AudioConfig *m4ac,
+                                     OutputConfiguration *oc,
                                      int channel_config)
 {
+    MPEG4AudioConfig *m4ac = &oc->m4ac;
     int extension_flag, ret, ep_config, res_flags;
     uint8_t layout_map[MAX_ELEM_ID*4][3];
     int tags = 0;
 
     m4ac->frame_length_short = get_bits1(gb);
-    if (m4ac->frame_length_short && m4ac->sbr == 1) {
-      avpriv_report_missing_feature(avctx, "SBR with 960 frame length");
-      if (ac) ac->warned_960_sbr = 1;
-      m4ac->sbr = 0;
-      m4ac->ps = 0;
-    }
 
     if (get_bits1(gb))       // dependsOnCoreCoder
         skip_bits(gb, 14);   // coreCoderDelay
@@ -882,6 +1012,11 @@ static int decode_ga_specific_config(AACDecContext *ac, AVCodecContext *avctx,
         if ((ret = ff_aac_set_default_channel_config(ac, avctx, layout_map,
                                                      &tags, channel_config)))
             return ret;
+    }
+
+    if (!ac) {
+        memcpy(oc->layout_map, layout_map, tags * sizeof(layout_map[0]));
+        oc->layout_map_tags = tags;
     }
 
     if (count_channels(layout_map, tags) > 1) {
@@ -1040,7 +1175,7 @@ static int decode_audio_specific_config_gb(AACDecContext *ac,
     case AOT_ER_AAC_LC:
     case AOT_ER_AAC_LD:
         if ((ret = decode_ga_specific_config(ac, avctx, gb, get_bit_alignment,
-                                             &oc->m4ac, m4ac->chan_config)) < 0)
+                                             oc, m4ac->chan_config)) < 0)
             return ret;
         break;
     case AOT_ER_AAC_ELD:
@@ -1102,12 +1237,17 @@ static av_cold int decode_close(AVCodecContext *avctx)
 {
     AACDecContext *ac = avctx->priv_data;
 
+    avcodec_free_context(&ac->sbr_probe);
+    av_frame_free(&ac->held);
+    av_frame_free(&ac->swap);
+    av_buffer_unref(&ac->pending_config);
+
     for (int i = 0; i < 2; i++) {
         OutputConfiguration *oc = &ac->oc[i];
         AACUSACConfig *usac = &oc->usac;
         for (int j = 0; j < usac->nb_elems; j++) {
             AACUsacElemConfig *ec = &usac->elems[j];
-            av_freep(&ec->ext.pl_data);
+            av_refstruct_unref(&ec->ext.pl_buf);
         }
 
         av_channel_layout_uninit(&ac->oc[i].ch_layout);
@@ -1176,6 +1316,29 @@ static av_cold int init_dsp(AVCodecContext *avctx)
     return 0;
 }
 
+/**
+ * The samples output after a seek before the output is reliable.
+ * Frames overlap, so the frame before the first one is needed, and the
+ * three before it for the low delay filterbank of ELD. SBR also keeps the
+ * state of the frame before and codes its envelopes relative to it, so one
+ * more frame is needed, of twice as many output samples when SBR doubles
+ * the sample rate.
+ */
+static int seek_preroll(const MPEG4AudioConfig *m4ac)
+{
+    int frame = m4ac->frame_length_short ? 960 : 1024;
+    int frames = 1 + (m4ac->sbr == 1);
+    int upsampled = m4ac->sbr == 1 && m4ac->ext_sample_rate > m4ac->sample_rate;
+
+    if (m4ac->object_type == AOT_USAC)
+        frame = m4ac->frame_length_short ? 768 : 1024;
+    else if (m4ac->object_type == AOT_ER_AAC_LD || m4ac->object_type == AOT_ER_AAC_ELD)
+        frame >>= 1;
+    if (m4ac->object_type == AOT_ER_AAC_ELD)
+        frames += 2;
+    return (frame * frames) << upsampled;
+}
+
 av_cold int ff_aac_decode_init(AVCodecContext *avctx)
 {
     AACDecContext *ac = avctx->priv_data;
@@ -1188,6 +1351,11 @@ av_cold int ff_aac_decode_init(AVCodecContext *avctx)
 
     ac->avctx = avctx;
     ac->oc[1].m4ac.sample_rate = avctx->sample_rate;
+
+    ac->held = av_frame_alloc();
+    ac->swap = av_frame_alloc();
+    if (!ac->held || !ac->swap)
+        return AVERROR(ENOMEM);
 
     if (avctx->extradata_size > 0) {
         if ((ret = decode_audio_specific_config(ac, ac->avctx, &ac->oc[1],
@@ -1215,7 +1383,7 @@ av_cold int ff_aac_decode_init(AVCodecContext *avctx)
         ac->oc[1].m4ac.chan_config = i;
 
         if (ac->oc[1].m4ac.chan_config) {
-            int ret = ff_aac_set_default_channel_config(ac, avctx, layout_map,
+            ret = ff_aac_set_default_channel_config(ac, avctx, layout_map,
                                                         &layout_map_tags,
                                                         ac->oc[1].m4ac.chan_config);
             if (!ret)
@@ -1225,6 +1393,9 @@ av_cold int ff_aac_decode_init(AVCodecContext *avctx)
                 return AVERROR_INVALIDDATA;
         }
     }
+
+    /* A larger pre-roll declared by the container is kept. */
+    avctx->seek_preroll = FFMAX(avctx->seek_preroll, seek_preroll(&ac->oc[1].m4ac));
 
     if (avctx->ch_layout.nb_channels > MAX_CHANNELS) {
         av_log(avctx, AV_LOG_ERROR, "Too many channels\n");
@@ -1361,7 +1532,9 @@ static int decode_ics_info(AACDecContext *ac, IndividualChannelStream *ics,
                 ics->tns_max_bands =  ff_tns_max_bands_512[sampling_index];
             }
             if (!ics->num_swb || !ics->swb_offset) {
-                ret_fail = AVERROR_BUG;
+                av_log(ac->avctx, AV_LOG_ERROR,
+                       "Unsupported sample rate index %d for LD/ELD\n",
+                       sampling_index);
                 goto fail;
             }
         } else {
@@ -1728,7 +1901,7 @@ int ff_aac_decode_ics(AACDecContext *ac, SingleChannelElement *sce,
             }
         }
         // I see no textual basis in the spec for this occurring after SSR gain
-        // control, but this is what both reference and real implmentations do
+        // control, but this is what both reference and real implementations do
         if (tns->present && er_syntax) {
             ret = ff_aac_decode_tns(ac, tns, gb, ics);
             if (ret < 0)
@@ -1886,7 +2059,7 @@ static int decode_fill(AACDecContext *ac, GetBitContext *gb, int len) {
         av_log(ac->avctx, AV_LOG_DEBUG, "FILL:%s\n", buf);
 
     if (sscanf(buf, "libfaac %d.%d", &major, &minor) == 2){
-        ac->avctx->internal->skip_samples = 1024;
+        ac->fill_skip = 1024;
     }
 
 unknown:
@@ -1915,16 +2088,10 @@ static int decode_extension_payload(AACDecContext *ac, GetBitContext *gb, int cn
     switch (type) { // extension type
     case EXT_SBR_DATA_CRC:
         crc_flag++;
+        av_fallthrough;
     case EXT_SBR_DATA:
         if (!che) {
             av_log(ac->avctx, AV_LOG_ERROR, "SBR was found before the first channel element.\n");
-            return res;
-        } else if (ac->oc[1].m4ac.frame_length_short) {
-            if (!ac->warned_960_sbr)
-              avpriv_report_missing_feature(ac->avctx,
-                                            "SBR with 960 frame length");
-            ac->warned_960_sbr = 1;
-            skip_bits_long(gb, 8 * cnt - 4);
             return res;
         } else if (!ac->oc[1].m4ac.sbr) {
             av_log(ac->avctx, AV_LOG_ERROR, "SBR signaled to be not-present but was found in the bitstream.\n");
@@ -1946,7 +2113,8 @@ static int decode_extension_payload(AACDecContext *ac, GetBitContext *gb, int cn
             ac->avctx->profile = AV_PROFILE_AAC_HE;
         }
 
-        ac->proc.sbr_decode_extension(ac, che, gb, crc_flag, cnt, elem_type);
+        ac->proc.sbr_decode_extension(ac, che, gb, crc_flag, cnt, elem_type,
+                                      ac->oc[1].m4ac.frame_length_short);
 
         if (ac->oc[1].m4ac.ps == 1 && !ac->warned_he_aac_mono) {
             av_log(ac->avctx, AV_LOG_VERBOSE, "Treating HE-AAC mono as stereo.\n");
@@ -2003,6 +2171,15 @@ static void apply_channel_coupling(AACDecContext *ac, ChannelElement *cc,
     }
 }
 
+/* Finish postprocessing an element after SBR (if any). */
+static inline void finish_element(AACDecContext *ac, ChannelElement *che,
+                                  int type, int id, int samples)
+{
+    if (type <= TYPE_CCE)
+        apply_channel_coupling(ac, che, type, id, AFTER_IMDCT, ac->dsp.apply_independent_coupling);
+    ac->dsp.clip_output(ac, che, type, samples);
+}
+
 /**
  * Convert spectral data to samples, applying all supported tools as appropriate.
  */
@@ -2054,21 +2231,52 @@ static void spectral_to_sample(AACDecContext *ac, int samples)
                         if (ac->oc[1].m4ac.object_type == AOT_AAC_LTP)
                             ac->dsp.update_ltp(ac, &che->ch[1]);
                     }
-                    if (ac->oc[1].m4ac.sbr > 0) {
+                    if (ac->oc[1].m4ac.sbr > 0)
                         ac->proc.sbr_apply(ac, che, type,
-                                           che->ch[0].output,
-                                           che->ch[1].output);
-                    }
+                                           ac->oc[1].m4ac.frame_length_short,
+                                           che->ch[0].output, che->ch[1].output);
                 }
-                if (type <= TYPE_CCE)
-                    apply_channel_coupling(ac, che, type, i, AFTER_IMDCT, ac->dsp.apply_independent_coupling);
-                ac->dsp.clip_output(ac, che, type, samples);
+                finish_element(ac, che, type, i, samples);
                 che->present = 0;
             } else if (che) {
                 av_log(ac->avctx, AV_LOG_VERBOSE, "ChannelElement %d.%d missing \n", type, i);
+                memset(che->ch[0].output, 0, samples * sizeof(*che->ch[0].output));
+                if (type == TYPE_CPE)
+                    memset(che->ch[1].output, 0, samples * sizeof(*che->ch[1].output));
             }
         }
     }
+}
+
+static int drain_held(AACDecContext *ac, AVFrame *frame, int preserve_sbr);
+
+static int aac_layout_changed(const AACDecContext *ac,
+                              const uint8_t (*layout_map)[3], int tags)
+{
+    uint8_t old_map[MAX_ELEM_ID * 4][3], new_map[MAX_ELEM_ID * 4][3];
+    size_t size = tags * sizeof(old_map[0]);
+    int count[TYPE_END] = { 0 };
+
+    if (tags != ac->oc[1].layout_map_tags)
+        return 1;
+    memcpy(old_map, ac->oc[1].layout_map, size);
+    memcpy(new_map, layout_map, size);
+    if (ac->output_channel_order == CHANNEL_ORDER_DEFAULT) {
+        sniff_channel_order(old_map, tags);
+        sniff_channel_order(new_map, tags);
+    }
+    /* A unique SCE, CPE or LFE maps to element 0 of its type, even when
+     * other types are present. Keep comparing tags for repeated types
+     * so a program configuration can still reassign same-type elements. */
+    for (int i = 0; i < tags; i++)
+        count[old_map[i][0]]++;
+    for (int i = 0; i < tags; i++) {
+        int type = old_map[i][0];
+        if (type == new_map[i][0] && count[type] == 1 &&
+            (type == TYPE_SCE || type == TYPE_CPE || type == TYPE_LFE))
+            old_map[i][1] = new_map[i][1];
+    }
+    return memcmp(old_map, new_map, size) != 0;
 }
 
 static int parse_adts_frame_header(AACDecContext *ac, GetBitContext *gb)
@@ -2076,7 +2284,7 @@ static int parse_adts_frame_header(AACDecContext *ac, GetBitContext *gb)
     int size;
     AACADTSHeaderInfo hdr_info;
     uint8_t layout_map[MAX_ELEM_ID*4][3];
-    int layout_map_tags, ret;
+    int layout_map_tags, ret, reset_sbr;
 
     size = ff_adts_header_parse(gb, &hdr_info);
     if (size > 0) {
@@ -2087,14 +2295,27 @@ static int parse_adts_frame_header(AACDecContext *ac, GetBitContext *gb)
                                           "More than one AAC RDB per ADTS frame");
             ac->warned_num_aac_frames = 1;
         }
-        push_output_configuration(ac);
+        /* An equivalent ASC can leave the live configuration unlocked.
+         * A held SBR unit still proves synthesis has already started. */
+        reset_sbr = (!ac->held_delay && ac->oc[1].status != OC_LOCKED &&
+                     ac->oc[0].status != OC_LOCKED) ||
+                    ac->oc[1].m4ac.sample_rate != hdr_info.sample_rate ||
+                    ac->oc[1].m4ac.object_type != hdr_info.object_type;
         if (hdr_info.chan_config) {
-            ac->oc[1].m4ac.chan_config = hdr_info.chan_config;
             if ((ret = ff_aac_set_default_channel_config(ac, ac->avctx,
                                                          layout_map,
                                                          &layout_map_tags,
                                                          hdr_info.chan_config)) < 0)
                 return ret;
+            reset_sbr |= hdr_info.chan_config != ac->adts_chan_config &&
+                         aac_layout_changed(ac, layout_map, layout_map_tags);
+        }
+        if (ac->held_delay && reset_sbr &&
+            (ret = drain_held(ac, ac->frame, 1)) < 0)
+            return ret;
+        push_output_configuration(ac);
+        if (hdr_info.chan_config) {
+            ac->oc[1].m4ac.chan_config = hdr_info.chan_config;
             if ((ret = ff_aac_output_configure(ac, layout_map, layout_map_tags,
                                               FFMAX(ac->oc[1].status,
                                               OC_TRIAL_FRAME), 0)) < 0)
@@ -2121,9 +2342,8 @@ static int parse_adts_frame_header(AACDecContext *ac, GetBitContext *gb)
         ac->oc[1].m4ac.sampling_index  = hdr_info.sampling_index;
         ac->oc[1].m4ac.object_type     = hdr_info.object_type;
         ac->oc[1].m4ac.frame_length_short = 0;
-        if (ac->oc[0].status != OC_LOCKED ||
-            ac->oc[0].m4ac.chan_config != hdr_info.chan_config ||
-            ac->oc[0].m4ac.sample_rate != hdr_info.sample_rate) {
+        ac->adts_chan_config = hdr_info.chan_config;
+        if (reset_sbr) {
             ac->oc[1].m4ac.sbr = -1;
             ac->oc[1].m4ac.ps  = -1;
         }
@@ -2133,7 +2353,7 @@ static int parse_adts_frame_header(AACDecContext *ac, GetBitContext *gb)
     return size;
 }
 
-static int aac_decode_er_frame(AVCodecContext *avctx, AVFrame *frame,
+static int aac_decode_er_frame(AVCodecContext *avctx,
                                int *got_frame_ptr, GetBitContext *gb)
 {
     AACDecContext *ac = avctx->priv_data;
@@ -2146,8 +2366,6 @@ static int aac_decode_er_frame(AVCodecContext *avctx, AVFrame *frame,
 
     if (aot == AOT_ER_AAC_LD || aot == AOT_ER_AAC_ELD)
         samples >>= 1;
-
-    ac->frame = frame;
 
     if ((err = frame_configure_elements(avctx)) < 0)
         return err;
@@ -2192,6 +2410,15 @@ static int aac_decode_er_frame(AVCodecContext *avctx, AVFrame *frame,
 
     spectral_to_sample(ac, samples);
 
+    if (avctx->sample_rate <= 0)
+        avctx->sample_rate = m4ac->sample_rate;
+
+    if (avctx->sample_rate <= 0) {
+        av_log(avctx, AV_LOG_ERROR,
+               "Cannot output a frame without a valid sample rate\n");
+        return AVERROR_INVALIDDATA;
+    }
+
     if (!ac->frame->data[0] && samples) {
         av_log(avctx, AV_LOG_ERROR, "no frame data found\n");
         return AVERROR_INVALIDDATA;
@@ -2210,13 +2437,11 @@ static int decode_frame_ga(AVCodecContext *avctx, AACDecContext *ac,
                            GetBitContext *gb, int *got_frame_ptr)
 {
     int err;
-    int is_dmono;
     int elem_id;
     enum RawDataBlockType elem_type, che_prev_type = TYPE_END;
     uint8_t che_presence[4][MAX_ELEM_ID] = {{0}};
     ChannelElement *che = NULL, *che_prev = NULL;
     int samples = 0, multiplier, audio_found = 0, pce_found = 0, sce_count = 0;
-    AVFrame *frame = ac->frame;
 
     int payload_alignment = get_bits_count(gb);
     // parse
@@ -2293,6 +2518,15 @@ static int decode_frame_ga(AVCodecContext *avctx, AACDecContext *ac,
                        "Not evaluating a further program_config_element as this construct is dubious at best.\n");
                 pop_output_configuration(ac);
             } else {
+                if (aac_layout_changed(ac, layout_map, tags)) {
+                    if (ac->held_delay) {
+                        if (che_prev)
+                            return AVERROR_INVALIDDATA;
+                        if ((err = drain_held(ac, ac->frame, 1)) < 0)
+                            break;
+                    }
+                    ac->oc[1].m4ac.sbr = ac->oc[1].m4ac.ps = -1;
+                }
                 err = ff_aac_output_configure(ac, layout_map, tags, OC_TRIAL_PCE, 1);
                 if (!err)
                     ac->oc[1].m4ac.chan_config = 0;
@@ -2349,7 +2583,15 @@ static int decode_frame_ga(AVCodecContext *avctx, AACDecContext *ac,
     if (ac->oc[1].status && audio_found) {
         avctx->sample_rate = ac->oc[1].m4ac.sample_rate << multiplier;
         avctx->frame_size = samples;
+        // Implicit SBR is only known once found in a frame.
+        avctx->seek_preroll = FFMAX(avctx->seek_preroll, seek_preroll(&ac->oc[1].m4ac));
         ac->oc[1].status = OC_LOCKED;
+    }
+
+    if (samples && avctx->sample_rate <= 0) {
+        av_log(avctx, AV_LOG_ERROR,
+               "Cannot output a frame without a valid sample rate\n");
+        return AVERROR_INVALIDDATA;
     }
 
     if (!ac->frame->data[0] && samples) {
@@ -2368,28 +2610,263 @@ static int decode_frame_ga(AVCodecContext *avctx, AACDecContext *ac,
     }
 
     /* for dual-mono audio (SCE + SCE) */
-    is_dmono = ac->dmono_mode && sce_count == 2 &&
-               !av_channel_layout_compare(&ac->oc[1].ch_layout,
-                                          &(AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO);
-    if (is_dmono) {
-        if (ac->dmono_mode == 1)
-            frame->data[1] = frame->data[0];
-        else if (ac->dmono_mode == 2)
-            frame->data[0] = frame->data[1];
-    }
+    if (sce_count == 2 &&
+        !av_channel_layout_compare(&ac->oc[1].ch_layout,
+                                   &(AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO))
+        ac->frame_dmono = ac->dmono_mode;
+    if (ac->oc[1].m4ac.sbr == 1)
+        ac->frame_delay = multiplier ? 962 : 481;
 
     return 0;
 }
 
+static void apply_dmono(AVFrame *frame, int mode)
+{
+    if (mode == 1)
+        frame->data[1] = frame->data[0];
+    else if (mode == 2)
+        frame->data[0] = frame->data[1];
+}
+
+/* Complete the held access unit with the first samples of the next one,
+ * or with silence when none continues it. */
+static void complete_held(AACDecContext *ac, const AVFrame *next, int next_delay)
+{
+    AVFrame *held = ac->held;
+    int delay = ac->held_delay, keep = held->nb_samples - delay;
+    int channels = held->ch_layout.nb_channels;
+
+    av_samples_copy(held->extended_data, held->extended_data, 0, delay,
+                    keep, channels, held->format);
+    if (next && next_delay == delay && next->nb_samples >= delay &&
+        next->sample_rate == held->sample_rate &&
+        !av_channel_layout_compare(&next->ch_layout, &held->ch_layout))
+        av_samples_copy(held->extended_data, next->extended_data, keep, 0,
+                        delay, channels, held->format);
+    else
+        av_samples_set_silence(held->extended_data, keep, delay,
+                               channels, held->format);
+    ac->held_delay = 0;
+}
+
+/**
+ * Complete the held access unit before the end of the stream or a
+ * configuration change. Render a silent core unit from the saved overlap
+ * and repeat the last SBR data, without consuming any real core overlap.
+ * At configuration changes, also leave the SBR state of continuing elements
+ * untouched. The frame is only used as a scratch buffer.
+ */
+static int drain_held(AACDecContext *ac, AVFrame *frame, int preserve_sbr)
+{
+    AVFrame *cur = ac->frame;
+    void *sbr_state = NULL;
+    int ret;
+
+    if (!ac->held_delay)
+        return 0;
+
+    ac->frame = frame;
+    ret = frame_configure_elements(ac->avctx);
+    if (ret < 0)
+        goto end;
+    if (!ret) {
+        const int fl960 = ac->oc[1].m4ac.frame_length_short;
+
+        memset(ac->buf_mdct, 0, sizeof(ac->buf_mdct));
+        for (int type = TYPE_LFE; type >= TYPE_SCE; type--) {
+            for (int id = 0; id < MAX_ELEM_ID; id++) {
+                ChannelElement *che = ac->che[type][id];
+                if (!che)
+                    continue;
+                if (type != TYPE_CCE || che->coup.coupling_point == AFTER_IMDCT) {
+                    ac->dsp.window_overlap(ac, &che->ch[0], fl960);
+                    if (type == TYPE_CPE)
+                        ac->dsp.window_overlap(ac, &che->ch[1], fl960);
+                    if (ac->oc[1].m4ac.sbr > 0) {
+                        ret = ac->proc.sbr_repeat(ac, che, type, fl960,
+                                                  preserve_sbr ? &sbr_state : NULL);
+                        if (ret < 0)
+                            goto end;
+                    }
+                }
+                finish_element(ac, che, type, id, ac->avctx->frame_size);
+            }
+        }
+    }
+    complete_held(ac, ret ? NULL : frame, ac->held_delay);
+    ret = 0;
+end:
+    av_free(sbr_state);
+    av_frame_unref(frame);
+    ac->frame = cur;
+    return ret;
+}
+
+/* Return the samples before the first access unit as their own frame. */
+static int output_start(AACDecContext *ac, AVFrame *frame, int *got_frame_ptr)
+{
+    AVCodecContext *avctx = ac->avctx;
+    const AVFrame *held = ac->held;
+    const AVFrameSideData *trim = av_frame_get_side_data(held, AV_FRAME_DATA_SKIP_SAMPLES);
+    int skip = ac->held_fill_skip != 0, ret;
+
+    if (trim && trim->size >= 10) {
+        unsigned padding = AV_RL32(trim->data + 4);
+        /* discard_samples() ignores an oversized end trim. */
+        skip |= AV_RL32(trim->data) || (padding && padding <= held->nb_samples);
+    }
+    if (skip && !(avctx->flags2 & AV_CODEC_FLAG2_SKIP_MANUAL))
+        return 0;
+
+    frame->nb_samples = ac->held_delay;
+    if (skip) {
+        /* Install the startup skip before ff_get_buffer() copies packet
+         * properties. The held unit keeps its own, unmodified trim. */
+        AVFrameSideData *sd = av_frame_new_side_data(frame, AV_FRAME_DATA_SKIP_SAMPLES, 10);
+        if (!sd)
+            return AVERROR(ENOMEM);
+        AV_WL32(sd->data, frame->nb_samples);
+        AV_WL32(sd->data + 4, 0);
+        sd->data[8] = 1; /* convergence */
+        sd->data[9] = 0;
+    }
+    if ((ret = ff_get_buffer(avctx, frame, 0)) < 0)
+        return ret;
+    av_samples_copy(frame->extended_data, held->extended_data, 0, 0,
+                    frame->nb_samples, held->ch_layout.nb_channels, held->format);
+    if (!skip)
+        av_frame_remove_side_data(frame, AV_FRAME_DATA_SKIP_SAMPLES);
+    frame->sample_rate = held->sample_rate;
+    frame->flags       = held->flags;
+    frame->pts         = held->pts;
+    if (avctx->pkt_timebase.num) {
+        frame->duration = av_rescale_q(frame->nb_samples,
+                                       (AVRational){ 1, frame->sample_rate },
+                                       avctx->pkt_timebase);
+        if (frame->pts != AV_NOPTS_VALUE)
+            frame->pts = av_sat_sub64(frame->pts, frame->duration);
+    }
+    apply_dmono(frame, ac->held_dmono);
+    *got_frame_ptr = 1;
+    return 0;
+}
+
+/**
+ * SBR delays the output by 962 samples, or 481 when downsampled
+ * (ISO/IEC 14496-3:2019 Table 1.34). Hold each access unit until the next
+ * one supplies its last samples, so that every frame keeps the timestamps,
+ * trimming and properties of its own packet.
+ */
+static int output_access_unit(AACDecContext *ac, AVFrame *frame, int *got_frame_ptr,
+                              int consumed, int64_t pkt_dts)
+{
+    AVFrame *held = ac->held;
+    int start = !ac->started, ret, fill_skip;
+
+    if (!*got_frame_ptr)
+        return consumed;
+    ac->started = 1;
+    fill_skip = ac->fill_skip;
+    ac->fill_skip = 0;
+    frame->pkt_dts = pkt_dts;
+
+    if (!ac->frame_delay && !held->buf[0]) {
+        if (fill_skip)
+            ac->avctx->internal->skip_samples = fill_skip;
+        apply_dmono(frame, ac->frame_dmono);
+        return consumed;
+    }
+
+    /* Capture the owning DTS before returning this frame on a later packet. */
+    if (frame->pts == AV_NOPTS_VALUE)
+        frame->pts = pkt_dts;
+
+    av_frame_move_ref(ac->swap, frame);
+    if (held->buf[0]) {
+        if (ac->held_delay)
+            complete_held(ac, ac->swap, ac->frame_delay);
+        /* Replay the packet to return a completed non-SBR unit immediately. */
+        if (!ac->frame_delay) {
+            ac->held_consumed = consumed;
+            consumed = 0;
+        }
+        if (ac->held_fill_skip)
+            ac->avctx->internal->skip_samples = ac->held_fill_skip;
+        apply_dmono(held, ac->held_dmono);
+        av_frame_move_ref(frame, held);
+    } else {
+        *got_frame_ptr = 0;
+    }
+    FFSWAP(AVFrame *, ac->held, ac->swap);
+    ac->held_delay = ac->frame_delay;
+    ac->held_dmono = ac->frame_dmono;
+    ac->held_fill_skip = fill_skip;
+    if (start && (ret = output_start(ac, frame, got_frame_ptr)) < 0)
+        return ret;
+    if (*got_frame_ptr)
+        frame->pkt_dts = pkt_dts;
+    return consumed;
+}
+
+/* Return the held access unit when the packet that completed it is
+ * returned again, or at the end of the stream. */
+static int output_held(AACDecContext *ac, AVFrame *frame, int *got_frame_ptr)
+{
+    int ret = ac->held_consumed;
+
+    if (!ac->held->buf[0] || (!ret && !ac->avctx->internal->draining))
+        return 0;
+    if (!ret && (ret = drain_held(ac, frame, 0)) < 0)
+        return ret;
+    ac->held_consumed = 0;
+    if (ac->held_fill_skip)
+        ac->avctx->internal->skip_samples = ac->held_fill_skip;
+    ac->held_fill_skip = 0;
+    apply_dmono(ac->held, ac->held_dmono);
+    av_frame_move_ref(frame, ac->held);
+    if (!ret)
+        frame->pkt_dts = AV_NOPTS_VALUE;
+    *got_frame_ptr = 1;
+    return ret;
+}
+
+static int aac_config_changed(const AACDecContext *ac, const OutputConfiguration *next)
+{
+    const MPEG4AudioConfig *m4ac = &ac->oc[1].m4ac;
+    const MPEG4AudioConfig *cfg = &next->m4ac;
+    int sbr = cfg->sbr == 1 ||
+              (cfg->ext_object_type == AOT_SBR && cfg->ext_sample_rate > 0);
+    int ps = cfg->ps < 0 && sbr && cfg->object_type == AOT_AAC_LC ? 1 : cfg->ps;
+
+    if (cfg->object_type != m4ac->object_type ||
+        cfg->sample_rate != m4ac->sample_rate ||
+        cfg->frame_length_short != m4ac->frame_length_short ||
+        (!cfg->sbr && m4ac->sbr == 1) ||
+        (sbr && cfg->ext_sample_rate != m4ac->ext_sample_rate) ||
+        (ps >= 0 && ps != (m4ac->ps == 1)))
+        return 1;
+    if (next->layout_map_tags)
+        return aac_layout_changed(ac, next->layout_map, next->layout_map_tags);
+    return cfg->chan_config != m4ac->chan_config;
+}
+
 static int aac_decode_frame_int(AVCodecContext *avctx, AVFrame *frame,
-                                int *got_frame_ptr, GetBitContext *gb,
-                                const AVPacket *avpkt)
+                                int *got_frame_ptr, GetBitContext *gb)
 {
     int err;
     AACDecContext *ac = avctx->priv_data;
 
     ac->frame = frame;
+    ac->frame_delay = ac->frame_dmono = 0;
     *got_frame_ptr = 0;
+
+    switch (ac->oc[1].m4ac.object_type) {
+    case AOT_ER_AAC_LC:
+    case AOT_ER_AAC_LTP:
+    case AOT_ER_AAC_LD:
+    case AOT_ER_AAC_ELD:
+        return aac_decode_er_frame(avctx, got_frame_ptr, gb);
+    }
 
     // USAC can't be packed into ADTS due to field size limitations.
     if (show_bits(gb, 12) == 0xfff && ac->oc[1].m4ac.object_type != AOT_USAC) {
@@ -2437,6 +2914,72 @@ fail:
     return err;
 }
 
+/* Return whether the incoming audio resolves an ambiguous ASC to a mode
+ * different from the one that produced the held access unit. */
+static int ambiguous_config_changed(AACDecContext *ac, const AVPacket *pkt,
+                                    const uint8_t *extradata, int size)
+{
+    AVCodecContext *probe = ac->sbr_probe;
+    AVFrame *frame = ac->swap; /* Empty between access units. */
+    AACDecContext *ctx;
+    GetBitContext gb;
+    int got_frame, ret = AVERROR(ENOMEM);
+
+    if (!pkt->size)
+        return AVERROR(EAGAIN);
+    if (probe) {
+        avcodec_flush_buffers(probe);
+    } else {
+        probe = ac->sbr_probe = avcodec_alloc_context3(ac->avctx->codec);
+        if (!probe)
+            goto end;
+        if ((ret = avcodec_open2(probe, NULL, NULL)) < 0)
+            goto end;
+    }
+    ctx = probe->priv_data;
+    ctx->oc[0].status = ctx->oc[1].status = OC_NONE;
+    if ((ret = decode_audio_specific_config(ctx, probe, &ctx->oc[1], extradata,
+                                            size * 8LL, 1)) < 0 ||
+        (ret = init_get_bits8(&gb, pkt->data, pkt->size)) < 0)
+        goto end;
+    ret = aac_decode_frame_int(probe, frame, &got_frame, &gb);
+    ctx->frame = NULL;
+    if (ret >= 0) {
+        const MPEG4AudioConfig *next = &ctx->oc[1].m4ac;
+        const MPEG4AudioConfig *old = &ac->oc[1].m4ac;
+
+        ret = !got_frame ? AVERROR(EAGAIN) :
+              next->sbr != 1 || next->ext_sample_rate != old->ext_sample_rate ||
+              (next->ps == 1) != (old->ps == 1);
+    }
+end:
+    av_frame_unref(frame);
+    if (ret < 0)
+        avcodec_free_context(&ac->sbr_probe);
+    return ret;
+}
+
+/* USAC config parsing needs a decoder context, so validate a change away
+ * from live SBR in a temporary context before completing the held unit. */
+static int validate_usac_config(const AVCodecContext *avctx,
+                                const uint8_t *data, int size)
+{
+    AVCodecContext *probe = avcodec_alloc_context3(avctx->codec);
+    int ret = AVERROR(ENOMEM);
+
+    if (!probe)
+        return ret;
+    probe->strict_std_compliance = avctx->strict_std_compliance;
+    probe->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (probe->extradata) {
+        memcpy(probe->extradata, data, size);
+        probe->extradata_size = size;
+        ret = avcodec_open2(probe, NULL, NULL);
+    }
+    avcodec_free_context(&probe);
+    return ret;
+}
+
 static int aac_decode_frame(AVCodecContext *avctx, AVFrame *frame,
                             int *got_frame_ptr, AVPacket *avpkt)
 {
@@ -2456,14 +2999,57 @@ static int aac_decode_frame(AVCodecContext *avctx, AVFrame *frame,
                                        AV_PKT_DATA_JP_DUALMONO,
                                        &jp_dualmono_size);
 
+    if (ac->held_consumed)
+        return output_held(ac, frame, got_frame_ptr);
+
+    if (!new_extradata && ac->pending_config && buf_size) {
+        new_extradata = ac->pending_config->data;
+        new_extradata_size = ac->pending_config->size - AV_INPUT_BUFFER_PADDING_SIZE;
+    }
     if (new_extradata) {
-        /* discard previous configuration */
-        ac->oc[1].status = OC_NONE;
-        err = decode_audio_specific_config(ac, ac->avctx, &ac->oc[1],
-                                           new_extradata,
-                                           new_extradata_size * 8LL, 1);
-        if (err < 0) {
-            return err;
+        OutputConfiguration next = { 0 };
+        MPEG4AudioConfig cfg;
+        int changed = 1;
+
+        if (new_extradata_size > INT_MAX / 8 ||
+            avpriv_mpeg4audio_get_config2(&cfg, new_extradata, new_extradata_size, 1, avctx) < 0)
+            return AVERROR_INVALIDDATA;
+        if (cfg.object_type != AOT_USAC) {
+            err = decode_audio_specific_config(NULL, avctx, &next, new_extradata,
+                                               new_extradata_size * 8LL, 1);
+            if (err < 0)
+                return err;
+            changed = aac_config_changed(ac, &next);
+        } else if (ac->held_delay) {
+            err = validate_usac_config(avctx, new_extradata, new_extradata_size);
+            if (err < 0)
+                return err;
+        }
+        if (ac->held_delay && !changed && next.m4ac.sbr < 0 &&
+            next.m4ac.ext_object_type != AOT_SBR) {
+            changed = ambiguous_config_changed(ac, avpkt, new_extradata, new_extradata_size);
+            if (changed < 0 && changed != AVERROR(EAGAIN))
+                return changed;
+        }
+        if (changed == AVERROR(EAGAIN)) {
+            AVBufferRef *pending = av_buffer_allocz(new_extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+
+            if (!pending)
+                return AVERROR(ENOMEM);
+            memcpy(pending->data, new_extradata, new_extradata_size);
+            av_buffer_unref(&ac->pending_config);
+            ac->pending_config = pending;
+        } else {
+            if (ac->held_delay && changed && (err = drain_held(ac, frame, 1)) < 0)
+                return err;
+            /* discard previous configuration */
+            ac->oc[1].status = OC_NONE;
+            err = decode_audio_specific_config(ac, ac->avctx, &ac->oc[1],
+                                               new_extradata,
+                                               new_extradata_size * 8LL, 1);
+            av_buffer_unref(&ac->pending_config);
+            if (err < 0)
+                return err;
         }
     }
 
@@ -2473,22 +3059,17 @@ static int aac_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     if (ac->force_dmono_mode >= 0)
         ac->dmono_mode = ac->force_dmono_mode;
 
+    if (!buf_size)
+        return output_held(ac, frame, got_frame_ptr);
+
     if (INT_MAX / 8 <= buf_size)
         return AVERROR_INVALIDDATA;
 
     if ((err = init_get_bits8(&gb, buf, buf_size)) < 0)
         return err;
 
-    switch (ac->oc[1].m4ac.object_type) {
-    case AOT_ER_AAC_LC:
-    case AOT_ER_AAC_LTP:
-    case AOT_ER_AAC_LD:
-    case AOT_ER_AAC_ELD:
-        err = aac_decode_er_frame(avctx, frame, got_frame_ptr, &gb);
-        break;
-    default:
-        err = aac_decode_frame_int(avctx, frame, got_frame_ptr, &gb, avpkt);
-    }
+    err = aac_decode_frame_int(avctx, frame, got_frame_ptr, &gb);
+    ac->frame = NULL;
     if (err < 0)
         return err;
 
@@ -2497,7 +3078,9 @@ static int aac_decode_frame(AVCodecContext *avctx, AVFrame *frame,
         if (buf[buf_offset])
             break;
 
-    return buf_size > buf_offset ? buf_consumed : buf_size;
+    return output_access_unit(ac, frame, got_frame_ptr,
+                              buf_size > buf_offset ? buf_consumed : buf_size,
+                              avpkt->dts);
 }
 
 #if CONFIG_AAC_LATM_DECODER
@@ -2527,6 +3110,9 @@ static const AVOption options[] = {
       { "coded",    "order in which the channels are coded in the bitstream",
         0, AV_OPT_TYPE_CONST, { .i64 = CHANNEL_ORDER_CODED }, .flags = AACDEC_FLAGS, .unit = "channel_order" },
 
+    { "target_level", "Target output loudness in dBFS for xHE-AAC normalization (0 = disabled)",
+        OFF(target_level), AV_OPT_TYPE_INT, { .i64 = 0 }, -70, 0, AACDEC_FLAGS },
+
     {NULL},
 };
 
@@ -2549,8 +3135,9 @@ const FFCodec ff_aac_decoder = {
     .close           = decode_close,
     FF_CODEC_DECODE_CB(aac_decode_frame),
     CODEC_SAMPLEFMTS(AV_SAMPLE_FMT_FLTP),
-    .p.capabilities  = AV_CODEC_CAP_CHANNEL_CONF | AV_CODEC_CAP_DR1,
-    .caps_internal   = FF_CODEC_CAP_INIT_CLEANUP,
+    .p.capabilities  = AV_CODEC_CAP_CHANNEL_CONF | AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
+    .caps_internal   = FF_CODEC_CAP_INIT_CLEANUP | FF_CODEC_CAP_FRAME_RATE_SKIP |
+                       FF_CODEC_CAP_SETS_PKT_DTS,
     CODEC_CH_LAYOUTS_ARRAY(ff_aac_ch_layout),
     .flush = flush,
     .p.profiles      = NULL_IF_CONFIG_SMALL(ff_aac_profiles),
@@ -2569,8 +3156,9 @@ const FFCodec ff_aac_fixed_decoder = {
     .close           = decode_close,
     FF_CODEC_DECODE_CB(aac_decode_frame),
     CODEC_SAMPLEFMTS(AV_SAMPLE_FMT_S32P),
-    .p.capabilities  = AV_CODEC_CAP_CHANNEL_CONF | AV_CODEC_CAP_DR1,
-    .caps_internal   = FF_CODEC_CAP_INIT_CLEANUP,
+    .p.capabilities  = AV_CODEC_CAP_CHANNEL_CONF | AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY,
+    .caps_internal   = FF_CODEC_CAP_INIT_CLEANUP | FF_CODEC_CAP_FRAME_RATE_SKIP |
+                       FF_CODEC_CAP_SETS_PKT_DTS,
     CODEC_CH_LAYOUTS_ARRAY(ff_aac_ch_layout),
     .p.profiles      = NULL_IF_CONFIG_SMALL(ff_aac_profiles),
     .flush = flush,

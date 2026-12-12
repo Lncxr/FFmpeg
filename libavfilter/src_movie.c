@@ -195,8 +195,14 @@ static int get_buffer(AVCodecContext *avctx, AVFrame *frame, int flags)
     default:
         return -1;
     }
+    if (!new)
+        return AVERROR(ENOMEM);
 
-    av_frame_copy_props(new, frame);
+    int ret = av_frame_copy_props(new, frame);
+    if (ret < 0) {
+        av_frame_free(&new);
+        return ret;
+    }
     av_frame_unref(frame);
     av_frame_move_ref(frame, new);
     av_frame_free(&new);
@@ -521,24 +527,26 @@ static int decode_packet(AVFilterContext *ctx, int i)
     AVPacket *pkt = movie->pkt;
     int ret = 0;
 
-    // submit the packet to the decoder
-    if (!movie->eof) {
+    // do not output more than 1 frame per iteration,
+    // so try to receive_frame first
+    ret = avcodec_receive_frame(dec, frame);
+    if (!movie->eof && ret == AVERROR(EAGAIN)) {
         ret = avcodec_send_packet(dec, pkt);
+        av_packet_unref(pkt);
         if (ret < 0)
             return ret;
+        ret = avcodec_receive_frame(dec, frame);
+    }
+    if (ret < 0) {
+        // those two return values are special and mean there is no output
+        // frame available, but there were no errors during decoding
+        if (ret == AVERROR_EOF || ret == AVERROR(EAGAIN))
+            return 0;
+        return ret;
     }
 
-    // get all the available frames from the decoder
+    // output a single frame
     if (ret >= 0) {
-        ret = avcodec_receive_frame(dec, frame);
-        if (ret < 0) {
-            // those two return values are special and mean there is no output
-            // frame available, but there were no errors during decoding
-            if (ret == AVERROR_EOF || ret == AVERROR(EAGAIN))
-                return 0;
-            return ret;
-        }
-
         frame->pts = frame->best_effort_timestamp;
         if (frame->pts != AV_NOPTS_VALUE) {
             if (movie->ts_offset)
@@ -555,7 +563,10 @@ static int decode_packet(AVFilterContext *ctx, int i)
             }
             st->last_pts = frame->pts;
         }
-        ret = ff_filter_frame(outlink, av_frame_clone(frame));
+        AVFrame *out = av_frame_clone(frame);
+        if (!out)
+            return AVERROR(ENOMEM);
+        ret = ff_filter_frame(outlink, out);
         if (ret < 0)
             return ret;
         if (ret == 0)
@@ -568,7 +579,7 @@ static int decode_packet(AVFilterContext *ctx, int i)
 static int activate(AVFilterContext *ctx)
 {
     MovieContext *movie = ctx->priv;
-    int wanted = 0, ret;
+    int wanted = 0, ret = 0;
 
     for (int i = 0; i < ctx->nb_outputs; i++) {
         if (ff_outlink_frame_wanted(ctx->outputs[i]))
@@ -579,7 +590,8 @@ static int activate(AVFilterContext *ctx)
         return FFERROR_NOT_READY;
 
     if (!movie->eof) {
-        ret = av_read_frame(movie->format_ctx, movie->pkt);
+        if (!movie->pkt->buf)
+            ret = av_read_frame(movie->format_ctx, movie->pkt);
         if (ret < 0) {
             movie->eof = 1;
             for (int i = 0; i < ctx->nb_outputs; i++)
@@ -592,8 +604,9 @@ static int activate(AVFilterContext *ctx)
 
             if (pkt_out_id >= 0) {
                 ret = decode_packet(ctx, pkt_out_id);
+            } else {
+                av_packet_unref(movie->pkt);
             }
-            av_packet_unref(movie->pkt);
             ff_filter_set_ready(ctx, 100);
             return (ret <= 0) ? ret : 0;
         }
@@ -603,7 +616,9 @@ static int activate(AVFilterContext *ctx)
         for (int i = 0; i < ctx->nb_outputs; i++) {
             if (!movie->st[i].eof) {
                 ret = decode_packet(ctx, i);
-                if (ret <= 0)
+                if (ret < 0)
+                    return ret;
+                if (ret == 0)
                     movie->st[i].eof = 1;
             }
             nb_eofs += movie->st[i].eof == 1;
@@ -648,6 +663,8 @@ static int process_command(AVFilterContext *ctx, const char *cmd, const char *ar
         char tail[2];
 
         if (sscanf(args, "%i|%"SCNi64"|%i %1s", &idx, &ts, &flags, tail) != 3)
+            return AVERROR(EINVAL);
+        if (idx + 1U > movie->format_ctx->nb_streams)
             return AVERROR(EINVAL);
 
         ret = av_seek_frame(movie->format_ctx, idx, ts, flags);

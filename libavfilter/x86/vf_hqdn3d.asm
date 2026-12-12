@@ -38,6 +38,9 @@ SECTION .text
     movzx  %1, word [srcq+(%2)*2]
 %endif
 %if %3 != 16
+%if %3 != 8
+    and    %1, (1<<%3)-1
+%endif
     shl    %1, 16-%3
     add    %1, (1<<(15-%3))-1
 %endif
@@ -87,7 +90,7 @@ ALIGN 16
     mov       [frameantq+xq*2], t0w
     movifnidn dstq, dstmp
 %if %1 != 16
-    shr    t0d, 16-%1 ; could eliminate this by storing from t0h, but only with some contraints on register allocation
+    shr    t0d, 16-%1 ; could eliminate this by storing from t0h, but only with some constraints on register allocation
 %endif
 %if %1 == 8
     mov    [dstq+xq], t0b

@@ -233,13 +233,13 @@ static void mjpeg_build_optimal_huffman(MJpegContext *m)
  * Header + values + stuffing.
  *
  * @param s The MPVEncContext.
+ * @param last_mb_y Row of the last coded macroblock.
  * @return int Error code, 0 if successful.
  */
-int ff_mjpeg_encode_stuffing(MPVEncContext *const s)
+int ff_mjpeg_encode_stuffing(MPVEncContext *const s, int last_mb_y)
 {
     MJpegContext *const m = s->mjpeg_ctx;
     PutBitContext *pbc = &s->pb;
-    int mb_y = s->c.mb_y - !s->c.mb_x;
     int ret;
 
 #if CONFIG_MJPEG_ENCODER
@@ -273,13 +273,13 @@ int ff_mjpeg_encode_stuffing(MPVEncContext *const s)
 
     ff_mjpeg_escape_FF(pbc, s->esc_pos);
 
-    if (s->c.slice_context_count > 1 && mb_y < s->c.mb_height - 1)
-        put_marker(pbc, RST0 + (mb_y&7));
+    if (s->c.slice_context_count > 1 && last_mb_y < s->c.mb_height - 1)
+        put_marker(pbc, RST0 + (last_mb_y & 7));
     s->esc_pos = put_bytes_count(pbc, 0);
 
 fail:
     for (int i = 0; i < 3; i++)
-        s->c.last_dc[i] = 128 << s->c.intra_dc_precision;
+        s->last_dc[i] = 128 << s->c.intra_dc_precision;
 
     return ret;
 }
@@ -371,11 +371,11 @@ static void record_block(MPVEncContext *const s, int16_t block[], int n)
     component = (n <= 3 ? 0 : (n&1) + 1);
     table_id = (n <= 3 ? 0 : 1);
     dc = block[0]; /* overflow is impossible */
-    val = dc - s->c.last_dc[component];
+    val = dc - s->last_dc[component];
 
     mjpeg_encode_coef(m, table_id, val, 0);
 
-    s->c.last_dc[component] = dc;
+    s->last_dc[component] = dc;
 
     /* AC coefs */
 
@@ -415,7 +415,7 @@ static void encode_block(MPVEncContext *const s, int16_t block[], int n)
     /* DC coef */
     component = (n <= 3 ? 0 : (n&1) + 1);
     dc = block[0]; /* overflow is impossible */
-    val = dc - s->c.last_dc[component];
+    val = dc - s->last_dc[component];
     if (n < 4) {
         ff_mjpeg_encode_dc(&s->pb, val, m->huff_size_dc_luminance, m->huff_code_dc_luminance);
         huff_size_ac = m->huff_size_ac_luminance;
@@ -425,7 +425,7 @@ static void encode_block(MPVEncContext *const s, int16_t block[], int n)
         huff_size_ac = m->huff_size_ac_chrominance;
         huff_code_ac = m->huff_code_ac_chrominance;
     }
-    s->c.last_dc[component] = dc;
+    s->last_dc[component] = dc;
 
     /* AC coefs */
 
@@ -462,70 +462,33 @@ static void encode_block(MPVEncContext *const s, int16_t block[], int n)
         put_bits(&s->pb, huff_size_ac[0], huff_code_ac[0]);
 }
 
-static void mjpeg_record_mb(MPVEncContext *const s, int16_t block[][64],
-                            int unused_x, int unused_y)
-{
-    if (s->c.chroma_format == CHROMA_444) {
-        record_block(s, block[0], 0);
-        record_block(s, block[2], 2);
-        record_block(s, block[4], 4);
-        record_block(s, block[8], 8);
-        record_block(s, block[5], 5);
-        record_block(s, block[9], 9);
-
-        if (16*s->c.mb_x+8 < s->c.width) {
-            record_block(s, block[1],   1);
-            record_block(s, block[3],   3);
-            record_block(s, block[6],   6);
-            record_block(s, block[10], 10);
-            record_block(s, block[7],   7);
-            record_block(s, block[11], 11);
-        }
-    } else {
-        for (int i = 0; i < 5; i++)
-            record_block(s, block[i], i);
-        if (s->c.chroma_format == CHROMA_420) {
-            record_block(s, block[5], 5);
-        } else {
-            record_block(s, block[6], 6);
-            record_block(s, block[5], 5);
-            record_block(s, block[7], 7);
-        }
-    }
-}
-
 static void mjpeg_encode_mb(MPVEncContext *const s, int16_t block[][64],
                             int unused_x, int unused_y)
 {
-    if (s->c.chroma_format == CHROMA_444) {
-        encode_block(s, block[0], 0);
-        encode_block(s, block[2], 2);
-        encode_block(s, block[4], 4);
-        encode_block(s, block[8], 8);
-        encode_block(s, block[5], 5);
-        encode_block(s, block[9], 9);
+    static const uint8_t blocks[][12] = {
+        [CHROMA_420] = { 0, 1, 2, 3, 4, 5 },
+        [CHROMA_422] = { 0, 1, 4, 5, 2, 3, 6, 7 },
+        [CHROMA_444] = { 0, 4, 5, 1, 6, 7, 2, 8, 9, 3, 10, 11 },
+    };
+    const MJpegContext *const m = s->mjpeg_ctx;
+    const int bottom = s->skipdct & 1;
+    int count = s->c.chroma_format == CHROMA_422 ? 4 : 6;
+    const uint8_t *order = blocks[s->c.chroma_format] + bottom * count;
 
-        if (16 * s->c.mb_x + 8 < s->c.width) {
-            encode_block(s, block[1], 1);
-            encode_block(s, block[3], 3);
-            encode_block(s, block[6], 6);
-            encode_block(s, block[10], 10);
-            encode_block(s, block[7], 7);
-            encode_block(s, block[11], 11);
+    if (s->c.chroma_format == CHROMA_444 && 16 * s->c.mb_x + 8 >= s->c.width)
+        count = 3;
+    if (m->huffman == HUFFMAN_TABLE_OPTIMAL) {
+        for (int i = 0; i < count; i++) {
+            int n = order[i];
+            record_block(s, block[n], n);
         }
     } else {
-        for (int i = 0; i < 5; i++)
-            encode_block(s, block[i], i);
-        if (s->c.chroma_format == CHROMA_420) {
-            encode_block(s, block[5], 5);
-        } else {
-            encode_block(s, block[6], 6);
-            encode_block(s, block[5], 5);
-            encode_block(s, block[7], 7);
+        for (int i = 0; i < count; i++) {
+            int n = order[i];
+            encode_block(s, block[n], n);
         }
+        s->i_tex_bits += get_bits_diff(s);
     }
-
-    s->i_tex_bits += get_bits_diff(s);
 }
 
 static av_cold int mjpeg_encode_init(AVCodecContext *avctx)
@@ -537,7 +500,6 @@ static av_cold int mjpeg_encode_init(AVCodecContext *avctx)
 
     s->mjpeg_ctx = m;
     m2->mpeg.encode_picture_header = mjpeg_amv_encode_picture_header;
-    // May be overridden below
     s->encode_mb                   = mjpeg_encode_mb;
 
     if (s->mpv_flags & FF_MPV_FLAG_QP_RD) {
@@ -601,7 +563,6 @@ static av_cold int mjpeg_encode_init(AVCodecContext *avctx)
 
     if (m->huffman == HUFFMAN_TABLE_OPTIMAL) {
         // If we are here, we have only one slice_context. So no loop necessary.
-        s->encode_mb = mjpeg_record_mb;
         return alloc_huffman(m2);
     }
 
@@ -609,8 +570,6 @@ static av_cold int mjpeg_encode_init(AVCodecContext *avctx)
 }
 
 #if CONFIG_AMV_ENCODER
-// maximum over s->mjpeg_vsample[i]
-#define V_MAX 2
 static int amv_encode_picture(AVCodecContext *avctx, AVPacket *pkt,
                               const AVFrame *pic_arg, int *got_packet)
 {
@@ -633,8 +592,8 @@ static int amv_encode_picture(AVCodecContext *avctx, AVPacket *pkt,
         return AVERROR(ENOMEM);
     //picture should be flipped upside-down
     for(i=0; i < 3; i++) {
-        int vsample = i ? 2 >> chroma_v_shift : 2;
-        pic->data[i] += pic->linesize[i] * (vsample * s->c.height / V_MAX - 1);
+        int v_shift = i ? chroma_v_shift : 0;
+        pic->data[i] += pic->linesize[i] * (AV_CEIL_RSHIFT(s->c.height, v_shift) - 1);
         pic->linesize[i] *= -1;
     }
     ret = ff_mpv_encode_picture(avctx, pkt, pic, got_packet);
@@ -646,11 +605,13 @@ static int amv_encode_picture(AVCodecContext *avctx, AVPacket *pkt,
 #define OFFSET(x) offsetof(MJPEGEncContext, mjpeg.x)
 #define VE AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_ENCODING_PARAM
 static const AVOption options[] = {
-#define AMV_OPTIONS_OFFSET 4
+#define AMV_OPTIONS_OFFSET 6
 { "huffman", "Huffman table strategy", OFFSET(huffman), AV_OPT_TYPE_INT, { .i64 = HUFFMAN_TABLE_OPTIMAL }, 0, NB_HUFFMAN_TABLE_OPTION - 1, VE, .unit = "huffman" },
     { "default", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = HUFFMAN_TABLE_DEFAULT }, INT_MIN, INT_MAX, VE, .unit = "huffman" },
     { "optimal", NULL, 0, AV_OPT_TYPE_CONST, { .i64 = HUFFMAN_TABLE_OPTIMAL }, INT_MIN, INT_MAX, VE, .unit = "huffman" },
 { "force_duplicated_matrix", "Always write luma and chroma matrix for mjpeg, useful for rtp streaming.", OFFSET(force_duplicated_matrix), AV_OPT_TYPE_BOOL, {.i64 = 0 }, 0, 1, VE },
+{ "xmp_gain_map", "Write Ultra HDR gain map metadata as an XMP packet", OFFSET(xmp_gain_map), AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, VE },
+{ "intra_dc_precision", "Precision of the DC coefficient - 8", FF_MPV_OFFSET(c.intra_dc_precision), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 3, VE },
 FF_MPV_COMMON_OPTS
 { NULL},
 };

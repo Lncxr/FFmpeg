@@ -21,13 +21,16 @@
  */
 
 #include <stdint.h>
+#include <inttypes.h>
 #include <EbSvtAv1ErrorCodes.h>
 #include <EbSvtAv1Enc.h>
 #include <EbSvtAv1Metadata.h>
 
+#include "libavutil/attributes.h"
 #include "libavutil/common.h"
 #include "libavutil/frame.h"
 #include "libavutil/imgutils.h"
+#include "libavutil/base64.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/mastering_display_metadata.h"
 #include "libavutil/mem.h"
@@ -38,9 +41,9 @@
 #include "codec_internal.h"
 #include "dovi_rpu.h"
 #include "encode.h"
-#include "packet_internal.h"
 #include "avcodec.h"
 #include "profiles.h"
+#include "qpfile_parser.h"
 
 typedef enum eos_status {
     EOS_NOT_REACHED = 0,
@@ -66,11 +69,39 @@ typedef struct SvtContext {
 
     DOVIContext dovi;
 
+    uint8_t *stats_buf;
+
     // User options.
     AVDictionary *svtav1_opts;
     int enc_mode;
     int crf;
     int qp;
+    char *qpfile_path;
+
+    /* qpfile state. Populated by ff_qpfile_load() in
+     * eb_enc_init() when qpfile_path is set, consumed per-frame in
+     * eb_send_frame(), released in eb_enc_close().
+     * The ROI map requires the versioned ROI ABI and is
+     * gated on the SVT-AV1 1.6.0+ ROI ABI (enable_roi_map flag and
+     * the ROI_MAP_EVENT priv-data type); older releases reject qpfile.
+     *
+     * roi_evts / roi_seg_maps are heap-owned arrays parallel to
+     * qpfile.frames; SVT-AV1 keeps the ROI-map pointer alive across
+     * the asynchronous encode pipeline (copy_private_data_list shallow-
+     * copies ROI_MAP_EVENT data), so we must preserve these until
+     * eb_enc_close().
+     */
+    FFQpFile  qpfile;
+    int             qpfile_loaded;
+#if SVT_AV1_CHECK_VERSION(1, 6, 0)
+    SvtAv1RoiMapEvt *roi_evts;
+    uint8_t        **roi_seg_maps;
+    unsigned int     roi_evt_count;
+    unsigned int     roi_b64_cols;
+    unsigned int     roi_b64_rows;
+    unsigned int     roi_input_frame;  /* input frames seen: the qpfile's frame index */
+    const SvtAv1RoiMapEvt *roi_evt_sent; /* last event SVT-AV1 accepted; it stays in force */
+#endif
 } SvtContext;
 
 static const struct {
@@ -210,7 +241,24 @@ static int config_enc_params(EbSvtAv1EncConfiguration *param,
 {
     SvtContext *svt_enc = avctx->priv_data;
     const AVPixFmtDescriptor *desc;
-    const AVDictionaryEntry av_unused *en = NULL;
+    av_unused const AVDictionaryEntry *en = NULL;
+
+#if !SVT_AV1_CHECK_VERSION(3, 0, 0)
+    // SVT-AV1 < 3.0.0 requires input dimensions of at least 64x64. Reject
+    // smaller inputs explicitly here to produce a clear error rather than
+    // relying on the library's internal validation, which may silently fail
+    // to produce output and cause the caller to hang.
+    // Sub-64px inputs were enabled upstream in MR !2356 (first released in
+    // v3.0.0); for those versions the library validates the dimensions
+    // itself.
+    if (avctx->width < 64 || avctx->height < 64) {
+        av_log(avctx, AV_LOG_ERROR,
+               "Input dimensions %dx%d are smaller than the minimum 64x64 "
+               "supported by SVT-AV1 < 3.0.0.\n",
+               avctx->width, avctx->height);
+        return AVERROR(EINVAL);
+    }
+#endif
 
     // Update param from options
     if (svt_enc->enc_mode >= -1)
@@ -238,14 +286,18 @@ static int config_enc_params(EbSvtAv1EncConfiguration *param,
     } else if (svt_enc->qp > 0) {
         param->qp                   = svt_enc->qp;
         param->rate_control_mode    = 0;
+#if SVT_AV1_CHECK_VERSION(4, 0, 0)
+        param->aq_mode = 0;
+#else
         param->enable_adaptive_quantization = 0;
+#endif
     }
 
     desc = av_pix_fmt_desc_get(avctx->pix_fmt);
-    param->color_primaries          = avctx->color_primaries;
-    param->matrix_coefficients      = (desc->flags & AV_PIX_FMT_FLAG_RGB) ?
-                                      AVCOL_SPC_RGB : avctx->colorspace;
-    param->transfer_characteristics = avctx->color_trc;
+    param->color_primaries          = (enum EbColorPrimaries)avctx->color_primaries;
+    param->matrix_coefficients      = (enum EbMatrixCoefficients)((desc->flags & AV_PIX_FMT_FLAG_RGB) ?
+                                      AVCOL_SPC_RGB : avctx->colorspace);
+    param->transfer_characteristics = (enum EbTransferCharacteristics)avctx->color_trc;
 
     if (avctx->color_range != AVCOL_RANGE_UNSPECIFIED)
         param->color_range = avctx->color_range == AVCOL_RANGE_JPEG;
@@ -338,6 +390,42 @@ static int config_enc_params(EbSvtAv1EncConfiguration *param,
             return AVERROR(ENOSYS);
     }
 #endif
+    if (avctx->flags & AV_CODEC_FLAG_PASS2) {
+        int stats_sz;
+
+        if (!avctx->stats_in) {
+            av_log(avctx, AV_LOG_ERROR, "No stats file for second pass\n");
+            return AVERROR(EINVAL);
+        }
+
+        stats_sz = AV_BASE64_DECODE_SIZE(strlen(avctx->stats_in));
+        if (stats_sz <= 0) {
+            av_log(avctx, AV_LOG_ERROR, "Invalid stats file size\n");
+            return AVERROR(EINVAL);
+        }
+
+        svt_enc->stats_buf = av_malloc(stats_sz);
+        if (!svt_enc->stats_buf) {
+            av_log(avctx, AV_LOG_ERROR, "Failed to allocate stats buffer\n");
+            return AVERROR(ENOMEM);
+        }
+
+        stats_sz = av_base64_decode(svt_enc->stats_buf, avctx->stats_in, stats_sz);
+        if (stats_sz < 0) {
+            av_log(avctx, AV_LOG_ERROR, "Failed to decode stats file\n");
+            av_freep(&svt_enc->stats_buf);
+            return AVERROR(EINVAL);
+        }
+
+        param->rc_stats_buffer.buf = svt_enc->stats_buf;
+        param->rc_stats_buffer.sz  = stats_sz;
+        param->pass = 2;
+
+        av_log(avctx, AV_LOG_VERBOSE, "Using %d bytes of 2-pass stats\n", stats_sz);
+    } else if (avctx->flags & AV_CODEC_FLAG_PASS1) {
+        param->pass = 1;
+        av_log(avctx, AV_LOG_VERBOSE, "Starting first pass\n");
+    }
 
     param->source_width     = avctx->width;
     param->source_height    = avctx->height;
@@ -421,6 +509,225 @@ static int read_in_data(EbSvtAv1EncConfiguration *param, const AVFrame *frame,
     return 0;
 }
 
+#if SVT_AV1_CHECK_VERSION(1, 6, 0)
+/* Translate a per-frame QP-offset file into an array of per-frame
+ * SvtAv1RoiMapEvt records.
+ *
+ * Strategy:
+ *   1. Average the 16x16 block offsets of each 64x64 superblock.
+ *   2. Pick up to QPFILE_SVTAV1_MAX_SEGMENTS segment values from the
+ *      averages (each distinct value when they fit, else uniform binning),
+ *      ordered descending with a nonnegative first entry: SVT-AV1 before
+ *      4.3.0 searches lower segment ids for a positive quantizer index and
+ *      has no fallback below segment 0.
+ *   3. Give each superblock the nearest segment through a lookup table.
+ *   4. Size b64_seg_map at the encoder's actual SB grid stride
+ *      ((max_input_luma_width+63)/64) so segmentation.c can index
+ *      it correctly even if the qpfile was cut against a smaller
+ *      preview.
+ *
+ * Per-SB rectangles fall out naturally -- SVT-AV1 consumes a dense
+ * per-SB segment map, so explicit rectangle decomposition would
+ * be redundant. Trade-off: per-MB qpfile resolution is rounded
+ * to per-SB granularity, losing spatial detail finer than 64x64
+ * px (a salient face smaller than that gets averaged with its
+ * surroundings). Suitable for object-sized ROIs generated by
+ * an external tool; finer granularity would require an SVT-AV1 ABI
+ * change.
+ *
+ * Lifetime: the library shallow-copies ROI_MAP_EVENT pointers
+ * (copy_private_data_list in enc_handle.c) and reads them later
+ * on async pipeline threads, so the SvtAv1RoiMapEvt and its
+ * b64_seg_map must outlive svt_av1_enc_send_picture() -- they
+ * are owned by SvtContext and freed in eb_enc_close().
+ */
+#define QPFILE_SVTAV1_MAX_SEGMENTS 8
+#define QPFILE_SVTAV1_SB_SIDE      4   /* 4 MBs (16 px each) per SB (64 px) */
+
+/* Average macroblock QP offsets into 64x64 superblock averages. */
+static void roi_average_map(const FFQpFrame *qf, unsigned dest_b64_cols,
+                            unsigned dest_b64_rows, int8_t *avg)
+{
+    unsigned mb_cols = qf->block_cols, mb_rows = qf->block_rows;
+    unsigned sb_y, sb_x;
+
+    for (sb_y = 0; sb_y < dest_b64_rows; sb_y++) {
+        for (sb_x = 0; sb_x < dest_b64_cols; sb_x++) {
+            long sum = 0;
+            unsigned count = 0;
+            unsigned mb_y0 = sb_y * QPFILE_SVTAV1_SB_SIDE;
+            unsigned mb_x0 = sb_x * QPFILE_SVTAV1_SB_SIDE;
+            unsigned mb_y1 = FFMIN(mb_y0 + QPFILE_SVTAV1_SB_SIDE, mb_rows);
+            unsigned mb_x1 = FFMIN(mb_x0 + QPFILE_SVTAV1_SB_SIDE, mb_cols);
+            unsigned i, j;
+
+            if (mb_x0 < mb_cols && mb_y0 < mb_rows) {
+                for (i = mb_y0; i < mb_y1; i++) {
+                    for (j = mb_x0; j < mb_x1; j++) {
+                        sum += qf->block_offsets[i * mb_cols + j];
+                        count++;
+                    }
+                }
+            }
+            avg[sb_y * dest_b64_cols + sb_x] =
+                count ? (int8_t)(int)(sum / (long)count) : 0;
+        }
+    }
+}
+
+/* Build a descending segment palette for SVT-AV1 with nonnegative segment 0. */
+static unsigned roi_palette(const int8_t *avg, size_t n_sb, int *seg_values)
+{
+    int max_avg = QPFILE_DELTA_MIN;
+    unsigned max_seg, n;
+    size_t i;
+
+    for (i = 0; i < n_sb; i++)
+        max_avg = FFMAX(max_avg, avg[i]);
+
+    max_seg = max_avg >= 0 ? QPFILE_SVTAV1_MAX_SEGMENTS
+                           : QPFILE_SVTAV1_MAX_SEGMENTS - 1;
+    n = ff_qpfile_palette(avg, n_sb, seg_values, max_seg);
+    if (max_avg < 0)
+        seg_values[n++] = 0;
+
+    for (unsigned k = 0; k < n / 2; k++)
+        FFSWAP(int, seg_values[k], seg_values[n - 1 - k]);
+
+    return n;
+}
+
+/* Build an SVT-AV1 ROI event and map for a frame, returning 0 or an error. */
+static int build_one_roi_evt(const FFQpFrame *qf,
+                             unsigned dest_b64_cols,
+                             unsigned dest_b64_rows,
+                             int8_t *avg,
+                             SvtAv1RoiMapEvt *out_evt,
+                             uint8_t **out_seg_map)
+{
+    int seg_values[QPFILE_SVTAV1_MAX_SEGMENTS];
+    uint8_t lut[QPFILE_LUT_SIZE];
+    uint8_t *seg_map = NULL;
+    size_t n_sb;
+    unsigned n_seg, i;
+
+    if (!dest_b64_cols || !dest_b64_rows)
+        return AVERROR(EINVAL);
+
+    n_sb = (size_t)dest_b64_rows * dest_b64_cols;
+    seg_map = av_calloc(n_sb, sizeof(*seg_map));
+    if (!seg_map)
+        return AVERROR(ENOMEM);
+
+    memset(out_evt, 0, sizeof(*out_evt));
+    out_evt->start_picture_number = qf->frame_index;
+    out_evt->b64_seg_map          = seg_map;
+    out_evt->max_seg_id           = 0;
+    out_evt->next                 = NULL;
+    *out_seg_map = seg_map;
+
+    if (!qf->block_offsets)
+        return 0;
+
+    roi_average_map(qf, dest_b64_cols, dest_b64_rows, avg);
+    n_seg = roi_palette(avg, n_sb, seg_values);
+    ff_qpfile_segment_lut(lut, seg_values, n_seg);
+
+    for (i = 0; i < n_sb; i++)
+        seg_map[i] = lut[avg[i] - QPFILE_DELTA_MIN];
+
+    out_evt->max_seg_id = (int8_t)(n_seg - 1u);
+    for (i = 0; i < n_seg; i++)
+        out_evt->seg_qp[i] = (int16_t)seg_values[i];
+
+    return 0;
+}
+
+/* Build ROI events for all qpfile frames, returning 0 or a negative error. */
+static int build_all_roi_evts(AVCodecContext *avctx, SvtContext *svt_enc)
+{
+    unsigned b64_cols = ((unsigned)avctx->width  + 63u) / 64u;
+    unsigned b64_rows = ((unsigned)avctx->height + 63u) / 64u;
+    unsigned n = svt_enc->qpfile.frame_count;
+    unsigned i;
+    int8_t *avg = NULL;
+    int ret = 0;
+
+    if (!n || !b64_cols || !b64_rows)
+        return AVERROR(EINVAL);
+
+    avg = av_malloc_array((size_t)b64_cols * b64_rows, sizeof(*avg));
+    if (!avg)
+        return AVERROR(ENOMEM);
+
+    svt_enc->roi_evts = av_calloc(n, sizeof(*svt_enc->roi_evts));
+    svt_enc->roi_seg_maps = av_calloc(n, sizeof(*svt_enc->roi_seg_maps));
+    if (!svt_enc->roi_evts || !svt_enc->roi_seg_maps) {
+        ret = AVERROR(ENOMEM);
+        goto end;
+    }
+    svt_enc->roi_evt_count = n;
+    svt_enc->roi_b64_cols  = b64_cols;
+    svt_enc->roi_b64_rows  = b64_rows;
+
+    for (i = 0; i < n; i++) {
+        ret = build_one_roi_evt(&svt_enc->qpfile.frames[i],
+                                b64_cols, b64_rows, avg,
+                                &svt_enc->roi_evts[i],
+                                &svt_enc->roi_seg_maps[i]);
+        if (ret < 0) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "failed to build ROI map for qpfile frame %u (%d)\n",
+                   i, ret);
+            goto end;
+        }
+        av_freep(&svt_enc->qpfile.frames[i].block_offsets);
+    }
+
+end:
+    av_free(avg);
+    return ret;
+}
+
+/* Look up the ROI map event of the record a frame uses, returning it, or
+ * NULL when there is none or SVT-AV1 already holds it. SVT-AV1 keeps the
+ * last event it accepted for all later frames, so an event is sent whenever
+ * the record in force changes: normally on the frame of the record, or on
+ * the next frame that reaches SVT-AV1 when that frame was dropped. */
+static SvtAv1RoiMapEvt *roi_evt_for_index(SvtContext *svt_enc, unsigned frame_index)
+{
+    const FFQpFrame *qf;
+    ptrdiff_t index;
+
+    if (!svt_enc->roi_evt_count)
+        return NULL;
+    qf = ff_qpfile_frame_for_index(&svt_enc->qpfile, frame_index);
+    if (!qf)
+        return NULL;
+    index = qf - svt_enc->qpfile.frames;
+    if ((unsigned)index >= svt_enc->roi_evt_count ||
+        &svt_enc->roi_evts[index] == svt_enc->roi_evt_sent)
+        return NULL;
+    return &svt_enc->roi_evts[index];
+}
+#endif /* SVT_AV1_CHECK_VERSION(1, 6, 0) */
+
+/* Load the QP file and check its grid, returning 0 or a negative error code. */
+static av_cold int load_qpfile(AVCodecContext *avctx)
+{
+    SvtContext *svt_enc = avctx->priv_data;
+    int ret = ff_qpfile_load(avctx, svt_enc->qpfile_path, &svt_enc->qpfile);
+
+    if (ret < 0) {
+        av_log(avctx, AV_LOG_ERROR, "cannot read qpfile %s: %s\n",
+               svt_enc->qpfile_path, av_err2str(ret));
+        return ret;
+    }
+    svt_enc->qpfile_loaded = 1;
+    return ff_qpfile_check_grid(avctx, "libsvtav1", &svt_enc->qpfile,
+                                avctx->width, avctx->height);
+}
+
 static av_cold int eb_enc_init(AVCodecContext *avctx)
 {
     SvtContext   *svt_enc = avctx->priv_data;
@@ -444,10 +751,64 @@ static av_cold int eb_enc_init(AVCodecContext *avctx)
         return ret;
     }
 
+    if (svt_enc->qpfile_path && *svt_enc->qpfile_path) {
+        ret = load_qpfile(avctx);
+        if (ret < 0)
+            return ret;
+#if SVT_AV1_CHECK_VERSION(1, 6, 0)
+        if (svt_enc->enc_params.rate_control_mode != 0) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "qpfile with libsvtav1 needs CRF or constant-QP rate "
+                   "control (rc 0); SVT-AV1 applies ROI maps only there.\n");
+            return AVERROR(EINVAL);
+        }
+        /* SVT-AV1 reads the ROI map with superblock positions of the
+         * scaled frame but the stride of the full-size map, so internal
+         * scaling would move the offsets to other superblocks. */
+        if (svt_enc->enc_params.superres_mode != SUPERRES_NONE ||
+            svt_enc->enc_params.resize_mode != RESIZE_NONE) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "qpfile with libsvtav1 does not support internal "
+                   "scaling (superres-mode or resize-mode other than 0).\n");
+            return AVERROR(EINVAL);
+        }
+        /* SVT-AV1 can encode the first pass at a reduced size and then
+         * reads the ROI map with the stride of that size, so the first
+         * pass is refused even where it would not be downsampled. */
+        if (svt_enc->enc_params.pass == 1) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "qpfile with libsvtav1 does not support the first pass.\n");
+            return AVERROR(EINVAL);
+        }
+        /* Build all per-frame ROI map events upfront. SVT-AV1 reads
+         * ROI_MAP_EVENT data via shallow-copied pointers on async
+         * pipeline threads, so the events and their b64_seg_maps must
+         * live for the whole encode session. Then flip enable_roi_map
+         * before set_parameter so the encoder allocates segmentation
+         * state.
+         */
+        ret = build_all_roi_evts(avctx, svt_enc);
+        if (ret < 0)
+            return ret;
+        svt_enc->enc_params.enable_roi_map = 1;
+        av_log(avctx, AV_LOG_VERBOSE,
+               "qpfile=%s loaded (frames=%u, %ux%u qpfile blocks "
+               "-> %ux%u SB ROI grid).\n",
+               svt_enc->qpfile_path, svt_enc->qpfile.frame_count,
+               svt_enc->qpfile.block_cols, svt_enc->qpfile.block_rows,
+               svt_enc->roi_b64_cols, svt_enc->roi_b64_rows);
+#else
+        av_log(avctx, AV_LOG_ERROR,
+               "qpfile needs SVT-AV1 1.6.0 or newer.\n");
+        return AVERROR(ENOSYS);
+#endif
+    }
+
     svt_ret = svt_av1_enc_set_parameter(svt_enc->svt_handle, &svt_enc->enc_params);
     if (svt_ret != EB_ErrorNone) {
         return svt_print_error(avctx, svt_ret, "Error setting encoder parameters");
     }
+
 
     svt_ret = svt_av1_enc_init(svt_enc->svt_handle);
     if (svt_ret != EB_ErrorNone) {
@@ -497,6 +858,9 @@ static int eb_send_frame(AVCodecContext *avctx, const AVFrame *frame)
     AVFrameSideData *sd;
     EbErrorType svt_ret;
     int ret;
+#if SVT_AV1_CHECK_VERSION(1, 6, 0)
+    unsigned roi_frame = 0;
+#endif
 
     if (!frame) {
         EbBufferHeaderType headerPtrLast;
@@ -512,6 +876,13 @@ static int eb_send_frame(AVCodecContext *avctx, const AVFrame *frame)
         svt_enc->eos_flag = EOS_SENT;
         return 0;
     }
+
+#if SVT_AV1_CHECK_VERSION(1, 6, 0)
+    /* Count every input frame before any step that can fail, so that the
+     * frames after a dropped one keep their own qpfile records. */
+    if (svt_enc->qpfile_loaded)
+        roi_frame = svt_enc->roi_input_frame++;
+#endif
 
     ret = read_in_data(&svt_enc->enc_params, frame, headerPtr);
     if (ret < 0)
@@ -552,8 +923,44 @@ static int eb_send_frame(AVCodecContext *avctx, const AVFrame *frame)
         return AVERROR_INVALIDDATA;
     }
 
+#if SVT_AV1_CHECK_VERSION(1, 6, 0)
+    /* qpfile -> SVT-AV1 ROI map: attach the (already-built)
+     * per-frame ROI map event as a stack-local priv-data node. The
+     * encoder's resource_coordination_process.c expects
+     *   node->size == sizeof(SvtAv1RoiMapEvt*)
+     * and uses node->data as a pointer that must outlive the async
+     * pipeline -- so the SvtAv1RoiMapEvt + b64_seg_map live in
+     * svt_enc->roi_evts/roi_seg_maps until eb_enc_close(). The
+     * EbPrivDataNode itself is shallow-copied by copy_private_data_list
+     * in enc_handle.c, so a stack-local node is safe.
+     */
+    EbPrivDataNode roi_node;
+    SvtAv1RoiMapEvt *roi_evt_ptr = NULL;
+    if (svt_enc->qpfile_loaded && svt_enc->roi_evt_count > 0)
+        roi_evt_ptr = roi_evt_for_index(svt_enc, roi_frame);
+    if (roi_evt_ptr) {
+        memset(&roi_node, 0, sizeof(roi_node));
+        roi_node.node_type = ROI_MAP_EVENT;
+        roi_node.data      = roi_evt_ptr;
+        roi_node.size      = (uint32_t)sizeof(SvtAv1RoiMapEvt *);
+        roi_node.next      = NULL;
+        headerPtr->p_app_private = &roi_node;
+    }
+#endif
 
     svt_ret = svt_av1_enc_send_picture(svt_enc->svt_handle, headerPtr);
+
+#if SVT_AV1_CHECK_VERSION(1, 6, 0)
+    /* Restore the slot for the next frame's send-path. The library
+     * already shallow-copied the priv-data list. */
+    if (roi_evt_ptr) {
+        headerPtr->p_app_private = NULL;
+        /* After a failed send the event goes out again with the next frame. */
+        if (svt_ret == EB_ErrorNone)
+            svt_enc->roi_evt_sent = roi_evt_ptr;
+    }
+#endif
+
     if (svt_ret != EB_ErrorNone)
         return svt_print_error(avctx, svt_ret, "Error sending a frame to encoder");
 
@@ -591,7 +998,7 @@ static int eb_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
     AVFrame *frame = svt_enc->frame;
     EbErrorType svt_ret;
     AVBufferRef *ref;
-    int ret = 0, pict_type;
+    int ret = 0;
 
     if (svt_enc->eos_flag == EOS_RECEIVED)
         return AVERROR_EOF;
@@ -603,9 +1010,9 @@ static int eb_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
         frame = NULL;
 
     ret = eb_send_frame(avctx, frame);
+    av_frame_unref(svt_enc->frame);
     if (ret < 0)
         return ret;
-    av_frame_unref(svt_enc->frame);
 
     svt_ret = svt_av1_enc_get_packet(svt_enc->svt_handle, &headerPtr, svt_enc->eos_flag);
     if (svt_ret == EB_NoErrorEmptyQueue)
@@ -615,9 +1022,45 @@ static int eb_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
 
 #if SVT_AV1_CHECK_VERSION(2, 0, 0)
     if (headerPtr->flags & EB_BUFFERFLAG_EOS) {
-         svt_enc->eos_flag = EOS_RECEIVED;
-         svt_av1_enc_release_out_buffer(&headerPtr);
-         return AVERROR_EOF;
+        if (avctx->flags & AV_CODEC_FLAG_PASS1) {
+            SvtAv1FixedBuf first_pass_stats = { 0 };
+            EbErrorType svt_ret_stats;
+            int b64_size;
+
+            svt_ret_stats = svt_av1_enc_get_stream_info(
+                svt_enc->svt_handle,
+                SVT_AV1_STREAM_INFO_FIRST_PASS_STATS_OUT,
+                &first_pass_stats);
+
+            if (svt_ret_stats != EB_ErrorNone) {
+                av_log(avctx, AV_LOG_ERROR,
+                       "Failed to get first pass stats\n");
+                svt_av1_enc_release_out_buffer(&headerPtr);
+                return AVERROR_EXTERNAL;
+            }
+
+            if (first_pass_stats.sz > 0 && first_pass_stats.buf) {
+                b64_size = AV_BASE64_SIZE(first_pass_stats.sz);
+                avctx->stats_out = av_malloc(b64_size);
+                if (!avctx->stats_out) {
+                    av_log(avctx, AV_LOG_ERROR,
+                           "Failed to allocate stats output buffer\n");
+                    svt_av1_enc_release_out_buffer(&headerPtr);
+                    return AVERROR(ENOMEM);
+                }
+
+                av_base64_encode(avctx->stats_out, b64_size,
+                                 first_pass_stats.buf, first_pass_stats.sz);
+
+                av_log(avctx, AV_LOG_VERBOSE,
+                       "First pass stats: %"PRIu64" bytes, encoded to %d bytes\n",
+                       first_pass_stats.sz, b64_size);
+            }
+        }
+
+        svt_enc->eos_flag = EOS_RECEIVED;
+        svt_av1_enc_release_out_buffer(&headerPtr);
+        return AVERROR_EOF;
     }
 #endif
 
@@ -637,10 +1080,11 @@ static int eb_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
     pkt->pts  = headerPtr->pts;
     pkt->dts  = headerPtr->dts;
 
+    enum AVPictureType pict_type;
     switch (headerPtr->pic_type) {
     case EB_AV1_KEY_PICTURE:
         pkt->flags |= AV_PKT_FLAG_KEY;
-        // fall-through
+        av_fallthrough;
     case EB_AV1_INTRA_ONLY_PICTURE:
         pict_type = AV_PICTURE_TYPE_I;
         break;
@@ -660,7 +1104,7 @@ static int eb_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
         svt_enc->eos_flag = EOS_RECEIVED;
 #endif
 
-    ff_side_data_set_encoder_stats(pkt, headerPtr->qp * FF_QP2LAMBDA, NULL, 0, pict_type);
+    ff_encode_add_stats_side_data(pkt, headerPtr->qp * FF_QP2LAMBDA, NULL, 0, pict_type);
 
     svt_av1_enc_release_out_buffer(&headerPtr);
 
@@ -684,6 +1128,25 @@ static av_cold int eb_enc_close(AVCodecContext *avctx)
     av_buffer_pool_uninit(&svt_enc->pool);
     av_frame_free(&svt_enc->frame);
     ff_dovi_ctx_unref(&svt_enc->dovi);
+    av_freep(&svt_enc->stats_buf);
+
+    if (svt_enc->qpfile_loaded) {
+#if SVT_AV1_CHECK_VERSION(1, 6, 0)
+        if (svt_enc->roi_seg_maps) {
+            for (unsigned i = 0; i < svt_enc->roi_evt_count; i++)
+                av_freep(&svt_enc->roi_seg_maps[i]);
+            av_freep(&svt_enc->roi_seg_maps);
+        }
+        av_freep(&svt_enc->roi_evts);
+        svt_enc->roi_evt_count = 0;
+        svt_enc->roi_b64_cols  = 0;
+        svt_enc->roi_b64_rows  = 0;
+        svt_enc->roi_input_frame = 0;
+        svt_enc->roi_evt_sent = NULL;
+#endif
+        ff_qpfile_free(&svt_enc->qpfile);
+        svt_enc->qpfile_loaded = 0;
+    }
 
     return 0;
 }
@@ -729,6 +1192,7 @@ static const AVOption options[] = {
     { "qp", "Initial Quantizer level value", OFFSET(qp),
       AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 63, VE },
     { "svtav1-params", "Set the SVT-AV1 configuration using a :-separated list of key=value parameters", OFFSET(svtav1_opts), AV_OPT_TYPE_DICT, { 0 }, 0, 0, VE },
+    { "qpfile",        "Read per-frame QP offsets from a file (needs SVT-AV1 1.6.0 or newer)", OFFSET(qpfile_path), AV_OPT_TYPE_STRING, { .str = NULL }, 0, 0, VE },
 
     { "dolbyvision", "Enable Dolby Vision RPU coding", OFFSET(dovi.enable), AV_OPT_TYPE_BOOL, {.i64 = FF_DOVI_AUTOMATIC }, -1, 1, VE, .unit = "dovi" },
     {   "auto", NULL, 0, AV_OPT_TYPE_CONST, {.i64 = FF_DOVI_AUTOMATIC}, .flags = VE, .unit = "dovi" },

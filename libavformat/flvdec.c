@@ -24,6 +24,9 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <float.h>
+
+#include "libavutil/attributes.h"
 #include "libavutil/avassert.h"
 #include "libavutil/avstring.h"
 #include "libavutil/channel_layout.h"
@@ -35,6 +38,7 @@
 #include "libavutil/intreadwrite.h"
 #include "libavutil/mastering_display_metadata.h"
 #include "avformat.h"
+#include "avio_internal.h"
 #include "demux.h"
 #include "internal.h"
 #include "flv.h"
@@ -46,16 +50,16 @@
 #define MAX_DEPTH 16      ///< arbitrary limit to prevent unbounded recursion
 
 typedef struct FLVMasteringMeta {
-    float r_x;
-    float r_y;
-    float g_x;
-    float g_y;
-    float b_x;
-    float b_y;
-    float white_x;
-    float white_y;
-    float max_luminance;
-    float min_luminance;
+    double r_x;
+    double r_y;
+    double g_x;
+    double g_y;
+    double b_x;
+    double b_y;
+    double white_x;
+    double white_y;
+    double max_luminance;
+    double min_luminance;
 } FLVMasteringMeta;
 
 typedef struct FLVMetaVideoColor {
@@ -301,9 +305,13 @@ static int flv_same_audio_codec(AVCodecParameters *apar, int flags, uint32_t cod
     }
 }
 
-static void flv_set_audio_codec(AVFormatContext *s, AVStream *astream,
+static int flv_set_audio_codec(AVFormatContext *s, AVStream *astream,
                                 AVCodecParameters *apar, int flv_codecid)
 {
+    FFStream *const astreami = ffstream(astream);
+    AVCodecParameters *par = astream->codecpar;
+    enum AVCodecID old_codec_id = astream->codecpar->codec_id;
+
     switch (flv_codecid) {
     // no distinction between S16 and S8 PCM codec flags
     case FLV_CODECID_PCM:
@@ -356,28 +364,34 @@ static void flv_set_audio_codec(AVFormatContext *s, AVStream *astream,
         break;
     case MKBETAG('m', 'p', '4', 'a'):
         apar->codec_id = AV_CODEC_ID_AAC;
-        return;
+        break;
     case MKBETAG('O', 'p', 'u', 's'):
         apar->codec_id = AV_CODEC_ID_OPUS;
         apar->sample_rate = 48000;
-        return;
+        break;
     case MKBETAG('.', 'm', 'p', '3'):
         apar->codec_id = AV_CODEC_ID_MP3;
-        return;
+        break;
     case MKBETAG('f', 'L', 'a', 'C'):
         apar->codec_id = AV_CODEC_ID_FLAC;
-        return;
+        break;
     case MKBETAG('a', 'c', '-', '3'):
         apar->codec_id = AV_CODEC_ID_AC3;
-        return;
+        break;
     case MKBETAG('e', 'c', '-', '3'):
         apar->codec_id = AV_CODEC_ID_EAC3;
-        return;
+        break;
     default:
         avpriv_request_sample(s, "Audio codec (%x)",
                flv_codecid >> FLV_AUDIO_CODECID_OFFSET);
         apar->codec_tag = flv_codecid >> FLV_AUDIO_CODECID_OFFSET;
     }
+
+    if (!astreami->need_context_update && par->codec_id != old_codec_id) {
+        avpriv_request_sample(s, "Changing the codec id midstream");
+        return AVERROR_PATCHWELCOME;
+    }
+    return 0;
 }
 
 static int flv_same_video_codec(AVCodecParameters *vpar, uint32_t flv_codecid)
@@ -386,6 +400,8 @@ static int flv_same_video_codec(AVCodecParameters *vpar, uint32_t flv_codecid)
         return 1;
 
     switch (flv_codecid) {
+    case MKBETAG('v', 'v', 'c', '1'):
+        return vpar->codec_id == AV_CODEC_ID_VVC;
     case FLV_CODECID_X_HEVC:
     case MKBETAG('h', 'v', 'c', '1'):
         return vpar->codec_id == AV_CODEC_ID_HEVC;
@@ -420,6 +436,10 @@ static int flv_set_video_codec(AVFormatContext *s, AVStream *vstream,
     enum AVCodecID old_codec_id = vstream->codecpar->codec_id;
 
     switch (flv_codecid) {
+    case MKBETAG('v', 'v', 'c', '1'):
+        par->codec_id = AV_CODEC_ID_VVC;
+        vstreami->need_parsing = AVSTREAM_PARSE_HEADERS;
+        break;
     case FLV_CODECID_X_HEVC:
     case MKBETAG('h', 'v', 'c', '1'):
         par->codec_id = AV_CODEC_ID_HEVC;
@@ -447,6 +467,7 @@ static int flv_set_video_codec(AVFormatContext *s, AVStream *vstream,
         break;
     case FLV_CODECID_VP6:
         par->codec_id = AV_CODEC_ID_VP6F;
+        av_fallthrough;
     case FLV_CODECID_VP6A:
         if (flv_codecid == FLV_CODECID_VP6A)
             par->codec_id = AV_CODEC_ID_VP6A;
@@ -533,7 +554,7 @@ static int parse_keyframes_index(AVFormatContext *s, AVIOContext *ioc, int64_t m
             break;
 
         arraylen = avio_rb32(ioc);
-        if (arraylen>>28)
+        if (arraylen>>28 || arraylen > (max_pos - avio_tell(ioc)) / 9)
             break;
 
         if       (!strcmp(KEYFRAMES_TIMESTAMP_TAG , str_val) && !times) {
@@ -560,7 +581,7 @@ static int parse_keyframes_index(AVFormatContext *s, AVIOContext *ioc, int64_t m
             if (avio_r8(ioc) != AMF_DATA_TYPE_NUMBER)
                 goto invalid;
             d = av_int2double(avio_rb64(ioc)) * factor;
-            if (isnan(d) || d < INT64_MIN || d > INT64_MAX)
+            if (isnan(d) || d < INT32_MIN || d >= (double)INT64_MAX)
                 goto invalid;
             if (avio_feof(ioc))
                 goto invalid;
@@ -595,6 +616,19 @@ finish:
     av_freep(&filepositions);
     avio_seek(ioc, initial_pos, SEEK_SET);
     return ret;
+}
+
+static void flv_set_mastering_value(AVFormatContext *s, double *dst,
+                                    const char *key, double value,
+                                    double min, double max)
+{
+    /* Older FFmpeg remuxes can contain endpoints rounded through float. */
+    if (value >= min * (1.0 - FLT_EPSILON) &&
+        value <= max * (1.0 + FLT_EPSILON))
+        *dst = av_clipd(value, min, max);
+    else
+        av_log(s, AV_LOG_WARNING, "Ignoring out of range value (%g) for %s\n",
+               value, key);
 }
 
 static int amf_parse_object(AVFormatContext *s, AVStream *astream,
@@ -693,6 +727,14 @@ static int amf_parse_object(AVFormatContext *s, AVStream *astream,
     }
 
     if (key) {
+#define FLV_SET_VALIDATED(dst, val, min, max)                                             \
+    do {                                                                                  \
+        if ((val) >= (min) && (val) <= (max))                                             \
+            (dst) = (val);                                                                \
+        else                                                                              \
+            av_log(s, AV_LOG_WARNING, "Ignoring out of range value (%g) for %s\n",        \
+                   (double)(val), key);                                                   \
+    } while (0)
         apar = astream ? astream->codecpar : NULL;
         vpar = vstream ? vstream->codecpar : NULL;
 
@@ -700,13 +742,14 @@ static int amf_parse_object(AVFormatContext *s, AVStream *astream,
         if (depth == 1) {
             if (amf_type == AMF_DATA_TYPE_NUMBER ||
                 amf_type == AMF_DATA_TYPE_BOOL) {
-                if (!strcmp(key, "duration"))
+                if (!strcmp(key, "duration") &&
+                    num_val >= 0 && num_val < INT64_MAX / AV_TIME_BASE)
                     s->duration = num_val * AV_TIME_BASE;
                 else if (!strcmp(key, "videodatarate") &&
-                         0 <= (int)(num_val * 1024.0))
+                         0 <= num_val && num_val < INT_MAX / 1024.0)
                     flv->video_bit_rate = num_val * 1024.0;
                 else if (!strcmp(key, "audiodatarate") &&
-                         0 <= (int)(num_val * 1024.0))
+                         0 <= num_val && num_val < INT_MAX / 1024.0)
                     flv->audio_bit_rate = num_val * 1024.0;
                 else if (!strcmp(key, "framerate")) {
                     flv->framerate = av_d2q(num_val, 1000);
@@ -714,22 +757,28 @@ static int amf_parse_object(AVFormatContext *s, AVStream *astream,
                         vstream->avg_frame_rate = flv->framerate;
                 } else if (flv->trust_metadata) {
                     if (!strcmp(key, "videocodecid") && vpar) {
-                        int ret = flv_set_video_codec(s, vstream, num_val, 0);
-                        if (ret < 0)
-                            return ret;
+                        if (0 <= num_val && num_val <= UINT32_MAX) {
+                            int ret = flv_set_video_codec(s, vstream, num_val, 0);
+                            if (ret < 0)
+                                return ret;
+                        }
                     } else if (!strcmp(key, "audiocodecid") && apar) {
-                        int id = ((int)num_val) << FLV_AUDIO_CODECID_OFFSET;
-                        flv_set_audio_codec(s, astream, apar, id);
+                        if (0 <= num_val && num_val <= (INT_MAX >> FLV_AUDIO_CODECID_OFFSET)) {
+                            int id = ((int)num_val) << FLV_AUDIO_CODECID_OFFSET;
+                            int ret = flv_set_audio_codec(s, astream, apar, id);
+                            if (ret < 0)
+                                return ret;
+                        }
                     } else if (!strcmp(key, "audiosamplerate") && apar) {
-                        apar->sample_rate = num_val;
+                        FLV_SET_VALIDATED(apar->sample_rate, num_val, 0, INT_MAX);
                     } else if (!strcmp(key, "audiosamplesize") && apar) {
-                        apar->bits_per_coded_sample = num_val;
+                        FLV_SET_VALIDATED(apar->bits_per_coded_sample, num_val, 0, INT_MAX);
                     } else if (!strcmp(key, "stereo") && apar) {
-                        av_channel_layout_default(&apar->ch_layout, num_val + 1);
+                        av_channel_layout_default(&apar->ch_layout, (num_val > 0) + 1);
                     } else if (!strcmp(key, "width") && vpar) {
-                        vpar->width = num_val;
+                        FLV_SET_VALIDATED(vpar->width, num_val, 0, INT_MAX);
                     } else if (!strcmp(key, "height") && vpar) {
-                        vpar->height = num_val;
+                        FLV_SET_VALIDATED(vpar->height, num_val, 0, INT_MAX);
                     } else if (!strcmp(key, "datastream")) {
                         AVStream *st = create_stream(s, AVMEDIA_TYPE_SUBTITLE, 0);
                         if (!st)
@@ -755,38 +804,40 @@ static int amf_parse_object(AVFormatContext *s, AVStream *astream,
 
         if (amf_type == AMF_DATA_TYPE_NUMBER && flv->meta_color_info_flag == FLV_COLOR_INFO_FLAG_PARSING) {
             FLVMetaVideoColor *meta_video_color = &flv->meta_color_info;
+            FLVMasteringMeta *mastering = &meta_video_color->mastering_meta;
             if (!strcmp(key, "colorPrimaries")) {
-                meta_video_color->primaries = num_val;
+                FLV_SET_VALIDATED(meta_video_color->primaries, num_val, 0, AVCOL_PRI_NB - 1);
             } else if (!strcmp(key, "transferCharacteristics")) {
-                meta_video_color->trc = num_val;
+                FLV_SET_VALIDATED(meta_video_color->trc, num_val, 0, AVCOL_TRC_NB - 1);
             } else if (!strcmp(key, "matrixCoefficients")) {
-                meta_video_color->matrix_coefficients = num_val;
+                FLV_SET_VALIDATED(meta_video_color->matrix_coefficients, num_val, 0, AVCOL_SPC_NB - 1);
             } else if (!strcmp(key, "maxFall")) {
-                meta_video_color->max_fall = num_val;
+                FLV_SET_VALIDATED(meta_video_color->max_fall, num_val, 0.0001, 10000);
             } else if (!strcmp(key, "maxCLL")) {
-                meta_video_color->max_cll = num_val;
+                FLV_SET_VALIDATED(meta_video_color->max_cll, num_val, 0.0001, 10000);
             } else if (!strcmp(key, "redX")) {
-                meta_video_color->mastering_meta.r_x = num_val;
+                flv_set_mastering_value(s, &mastering->r_x, key, num_val, 0.0001, 0.7400);
             } else if (!strcmp(key, "redY")) {
-                meta_video_color->mastering_meta.r_y = num_val;
+                flv_set_mastering_value(s, &mastering->r_y, key, num_val, 0.0001, 0.8400);
             } else if (!strcmp(key, "greenX")) {
-                meta_video_color->mastering_meta.g_x = num_val;
+                flv_set_mastering_value(s, &mastering->g_x, key, num_val, 0.0001, 0.7400);
             } else if (!strcmp(key, "greenY")) {
-                meta_video_color->mastering_meta.g_y = num_val;
+                flv_set_mastering_value(s, &mastering->g_y, key, num_val, 0.0001, 0.8400);
             } else if (!strcmp(key, "blueX")) {
-                meta_video_color->mastering_meta.b_x = num_val;
+                flv_set_mastering_value(s, &mastering->b_x, key, num_val, 0.0001, 0.7400);
             } else if (!strcmp(key, "blueY")) {
-                meta_video_color->mastering_meta.b_y = num_val;
+                flv_set_mastering_value(s, &mastering->b_y, key, num_val, 0.0001, 0.8400);
             } else if (!strcmp(key, "whitePointX")) {
-                meta_video_color->mastering_meta.white_x = num_val;
+                flv_set_mastering_value(s, &mastering->white_x, key, num_val, 0.0001, 0.7400);
             } else if (!strcmp(key, "whitePointY")) {
-                meta_video_color->mastering_meta.white_y = num_val;
+                flv_set_mastering_value(s, &mastering->white_y, key, num_val, 0.0001, 0.8400);
             } else if (!strcmp(key, "maxLuminance")) {
-                meta_video_color->mastering_meta.max_luminance = num_val;
+                flv_set_mastering_value(s, &mastering->max_luminance, key, num_val, 5, 10000);
             } else if (!strcmp(key, "minLuminance")) {
-                meta_video_color->mastering_meta.min_luminance = num_val;
+                flv_set_mastering_value(s, &mastering->min_luminance, key, num_val, 0.0001, 5);
             }
         }
+#undef FLV_SET_VALIDATED
 
         if (amf_type == AMF_DATA_TYPE_OBJECT && s->nb_streams == 1 &&
            ((!apar && !strcmp(key, "audiocodecid")) ||
@@ -842,7 +893,7 @@ static int flv_read_metabody(AVFormatContext *s, int64_t next_pos)
     FLVContext *flv = s->priv_data;
     AMFDataType type;
     AVStream *stream, *astream, *vstream;
-    AVStream av_unused *dstream;
+    av_unused AVStream *dstream;
     AVIOContext *ioc;
     int i;
     char buffer[32];
@@ -899,7 +950,7 @@ static int flv_read_header(AVFormatContext *s)
     FFFormatContext *const si = ffformatcontext(s);
     int flags;
     FLVContext *flv = s->priv_data;
-    int offset;
+    uint32_t offset;
     int pre_tag_size = 0;
 
     /* Actual FLV data at 0xe40000 in KUX file */
@@ -1046,10 +1097,12 @@ static int amf_skip_tag(AVIOContext *pb, AMFDataType type, int depth)
         break;
     case AMF_DATA_TYPE_ARRAY:
         parse_name = 0;
+        av_fallthrough;
     case AMF_DATA_TYPE_MIXEDARRAY:
         nb = avio_rb32(pb);
         if (nb < 0)
             return AVERROR_INVALIDDATA;
+        av_fallthrough;
     case AMF_DATA_TYPE_OBJECT:
         while(!pb->eof_reached && (nb-- > 0 || type != AMF_DATA_TYPE_ARRAY)) {
             if (parse_name) {
@@ -1086,8 +1139,10 @@ static int flv_data_packet(AVFormatContext *s, AVPacket *pkt,
     switch (avio_r8(pb)) {
     case AMF_DATA_TYPE_ARRAY:
         array = 1;
+        av_fallthrough;
     case AMF_DATA_TYPE_MIXEDARRAY:
         avio_seek(pb, 4, SEEK_CUR);
+        av_fallthrough;
     case AMF_DATA_TYPE_OBJECT:
         break;
     default:
@@ -1207,6 +1262,9 @@ static int flv_parse_video_color_info(AVFormatContext *s, AVStream *st, int64_t 
         return 0;
     }
 
+    flv->meta_color_info = (FLVMetaVideoColor) {
+        .matrix_coefficients = AVCOL_SPC_RESERVED,
+    };
     flv->meta_color_info_flag = FLV_COLOR_INFO_FLAG_PARSING;
     ret = amf_parse_object(s, NULL, NULL, buffer, next_pos, 0); // parse metadata
     if (ret < 0) {
@@ -1318,7 +1376,7 @@ static int flv_parse_mod_ex_data(AVFormatContext *s, int *pkt_type, int *size, i
     if (!ex_data)
         return AVERROR(ENOMEM);
 
-    ret = avio_read(s->pb, ex_data, ex_size);
+    ret = ffio_read_size(s->pb, ex_data, ex_size);
     if (ret < 0) {
         av_free(ex_data);
         return ret;
@@ -1539,8 +1597,16 @@ skip:
         goto leave;
     }
 
+    if (flv->time_pos <= pos) {
+        dts += flv->time_offset;
+    }
+
     for (;;) {
         int track_size = size;
+        if (size < 0) {
+            ret = FFERROR_REDO;
+            goto leave;
+        }
 
         if (multitrack_type != MultitrackTypeOneTrack) {
             track_size = avio_rb24(s->pb);
@@ -1575,10 +1641,6 @@ skip:
                 return AVERROR(ENOMEM);
         }
         av_log(s, AV_LOG_TRACE, "%d %X %d \n", stream_type, flags, st->discard);
-
-        if (flv->time_pos <= pos) {
-            dts += flv->time_offset;
-        }
 
         if ((s->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
             ((flags & FLV_VIDEO_FRAMETYPE_MASK) == FLV_FRAME_KEY ||
@@ -1635,13 +1697,16 @@ retry_duration:
             if (!av_channel_layout_check(&st->codecpar->ch_layout) ||
                 !st->codecpar->sample_rate ||
                 !st->codecpar->bits_per_coded_sample) {
+                av_channel_layout_uninit(&st->codecpar->ch_layout);
                 av_channel_layout_default(&st->codecpar->ch_layout, channels);
                 st->codecpar->sample_rate           = sample_rate;
                 st->codecpar->bits_per_coded_sample = bits_per_coded_sample;
             }
             if (!st->codecpar->codec_id) {
-                flv_set_audio_codec(s, st, st->codecpar,
+                ret = flv_set_audio_codec(s, st, st->codecpar,
                                     flags & FLV_AUDIO_CODECID_MASK);
+                if (ret < 0)
+                    goto leave;
                 flv->last_sample_rate =
                 sample_rate           = st->codecpar->sample_rate;
                 flv->last_channels    =
@@ -1654,14 +1719,19 @@ retry_duration:
                 }
                 par->sample_rate = sample_rate;
                 par->bits_per_coded_sample = bits_per_coded_sample;
-                flv_set_audio_codec(s, st, par, flags & FLV_AUDIO_CODECID_MASK);
+                ret = flv_set_audio_codec(s, st, par, flags & FLV_AUDIO_CODECID_MASK);
+                if (ret < 0)
+                    goto leave;
                 sample_rate = par->sample_rate;
                 avcodec_parameters_free(&par);
             }
         } else if (stream_type == FLV_STREAM_TYPE_AUDIO) {
-            if (!st->codecpar->codec_id)
-                flv_set_audio_codec(s, st, st->codecpar,
+            if (!st->codecpar->codec_id) {
+                ret = flv_set_audio_codec(s, st, st->codecpar,
                                     codec_id ? codec_id : (flags & FLV_AUDIO_CODECID_MASK));
+                if (ret < 0)
+                    goto leave;
+            }
 
             // These are not signalled in the flags anymore
             channels = 0;
@@ -1730,6 +1800,7 @@ retry_duration:
             st->codecpar->codec_id == AV_CODEC_ID_H264 ||
             st->codecpar->codec_id == AV_CODEC_ID_MPEG4 ||
             st->codecpar->codec_id == AV_CODEC_ID_HEVC ||
+            st->codecpar->codec_id == AV_CODEC_ID_VVC ||
             st->codecpar->codec_id == AV_CODEC_ID_AV1 ||
             st->codecpar->codec_id == AV_CODEC_ID_VP9) {
             int type = 0;
@@ -1753,8 +1824,14 @@ retry_duration:
             }
 
             if (st->codecpar->codec_id == AV_CODEC_ID_MPEG4 ||
-                ((st->codecpar->codec_id == AV_CODEC_ID_H264 || st->codecpar->codec_id == AV_CODEC_ID_HEVC) &&
+                ((st->codecpar->codec_id == AV_CODEC_ID_H264 ||
+                  st->codecpar->codec_id == AV_CODEC_ID_VVC ||
+                  st->codecpar->codec_id == AV_CODEC_ID_HEVC) &&
                  (!enhanced_flv || type == PacketTypeCodedFrames))) {
+                if (size < 3 || track_size < 3) {
+                    ret = AVERROR_INVALIDDATA;
+                    goto leave;
+                }
                 // sign extension
                 int32_t cts = (avio_rb24(s->pb) + 0xff800000) ^ 0xff800000;
                 pts = av_sat_add64(dts, cts);
@@ -1774,6 +1851,7 @@ retry_duration:
             if (type == 0 && (!st->codecpar->extradata || st->codecpar->codec_id == AV_CODEC_ID_AAC ||
                 st->codecpar->codec_id == AV_CODEC_ID_OPUS || st->codecpar->codec_id == AV_CODEC_ID_FLAC ||
                 st->codecpar->codec_id == AV_CODEC_ID_H264 || st->codecpar->codec_id == AV_CODEC_ID_HEVC ||
+                st->codecpar->codec_id == AV_CODEC_ID_VVC ||
                 st->codecpar->codec_id == AV_CODEC_ID_AV1 || st->codecpar->codec_id == AV_CODEC_ID_VP9)) {
                 AVDictionaryEntry *t;
 
@@ -1860,8 +1938,16 @@ retry_duration:
 next_track:
         if (track_size) {
             av_log(s, AV_LOG_WARNING, "Track size mismatch: %d!\n", track_size);
-            avio_skip(s->pb, track_size);
-            size -= track_size;
+            if (!avio_feof(s->pb)) {
+                if (track_size > 0) {
+                    avio_skip(s->pb, track_size);
+                    size -= track_size;
+                } else {
+                    /* We have somehow read more than the track had to offer, leave and re-sync */
+                    ret = FFERROR_REDO;
+                    goto leave;
+                }
+            }
         }
 
         if (!size)
@@ -1906,8 +1992,8 @@ leave:
         }
     }
 
-    if (ret >= 0)
-        flv->last_ts = pkt->dts;
+    if (ret >= 0 && dts != AV_NOPTS_VALUE)
+        flv->last_ts = dts;
 
     return ret ? ret : res;
 }

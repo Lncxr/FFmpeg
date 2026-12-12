@@ -31,6 +31,7 @@
 #include "jpegtables.h"
 #include "put_bits.h"
 #include "mjpegenc.h"
+#include "gain_map.h"
 #include "mjpegenc_common.h"
 #include "mjpeg.h"
 #include "version.h"
@@ -55,12 +56,11 @@ static int put_huffman_table(PutBitContext *p, int table_class, int table_id,
     return n + 17;
 }
 
-static void jpeg_table_header(AVCodecContext *avctx, PutBitContext *p,
-                              const MJpegContext *m,
+static void jpeg_table_header(PutBitContext *p, const MJpegContext *m,
                               const uint8_t intra_matrix_permutation[64],
                               const uint16_t luma_intra_matrix[64],
                               const uint16_t chroma_intra_matrix[64],
-                              int hsample[3], int use_slices, int matrices_differ)
+                              int restart_interval, int matrices_differ)
 {
     int size;
     uint8_t *ptr;
@@ -89,10 +89,10 @@ static void jpeg_table_header(AVCodecContext *avctx, PutBitContext *p,
         }
     }
 
-    if (use_slices) {
+    if (restart_interval) {
         put_marker(p, DRI);
         put_bits(p, 16, 4);
-        put_bits(p, 16, (avctx->width-1)/(8*hsample[0]) + 1);
+        put_bits(p, 16, restart_interval);
     }
 
     /* huffman table */
@@ -145,7 +145,7 @@ int ff_mjpeg_add_icc_profile_size(AVCodecContext *avctx, const AVFrame *frame,
         return 0;
 
     if (sd->size > ICC_MAX_CHUNKS * ICC_CHUNK_SIZE) {
-        av_log(avctx, AV_LOG_ERROR, "Cannot store %"SIZE_SPECIFIER" byte ICC "
+        av_log(avctx, AV_LOG_ERROR, "Cannot store %zu byte ICC "
                "profile: too large for JPEG\n",
                sd->size);
         return AVERROR_INVALIDDATA;
@@ -159,8 +159,50 @@ int ff_mjpeg_add_icc_profile_size(AVCodecContext *avctx, const AVFrame *frame,
     return 0;
 }
 
+static int want_gain_map_xmp(const struct MJpegContext *m,
+                             const AVGainMapParams *p)
+{
+    return m && m->xmp_gain_map && ff_gain_map_params_check_xmp(p);
+}
+
+int ff_mjpeg_add_gain_map_size(AVCodecContext *avctx, struct MJpegContext *m,
+                               const AVFrame *frame, size_t *max_pkt_size)
+{
+    if (avctx->codec_id != AV_CODEC_ID_MJPEG)
+        return 0;
+
+    AVFrameSideData *sd;
+    sd = av_frame_get_side_data(frame, AV_FRAME_DATA_GAIN_MAP_PARAMS);
+    if (!sd || sd->size < sizeof(AVGainMapParams))
+        return 0;
+
+    const AVGainMapParams *params = (const AVGainMapParams *) sd->data;
+    int ret = av_gain_map_params_validate(params);
+    if (ret < 0)
+        return ret;
+
+    size_t extra_size = 4 + sizeof(AV_ISO21496_IDENTIFIER) + AV_GAIN_MAP_MAX_PAYLOAD_SIZE;
+    if (m && m->xmp_gain_map) {
+        if (!ff_gain_map_params_check_xmp(params)) {
+            const int level = m->xmp_gain_map > 0 ? AV_LOG_ERROR : AV_LOG_WARNING;
+            av_log_once(avctx, level, AV_LOG_VERBOSE, &m->xmp_warned,
+                        "Gain map metadata is incompatible with Ultra HDR XMP\n");
+            if (m->xmp_gain_map > 0)
+                return AVERROR(ENOTSUP);
+        } else {
+            extra_size += 4 + sizeof(FF_GAIN_MAP_XMP_IDENT) + FF_GAIN_MAP_XMP_MAX_LEN;
+        }
+    }
+
+    size_t new_pkt_size = *max_pkt_size + extra_size;
+    if (new_pkt_size < *max_pkt_size) /* overflow */
+        return AVERROR_INVALIDDATA;
+    *max_pkt_size = new_pkt_size;
+    return 0;
+}
+
 static void jpeg_put_comments(AVCodecContext *avctx, PutBitContext *p,
-                              const AVFrame *frame)
+                              const AVFrame *frame, const struct MJpegContext *m)
 {
     const AVFrameSideData *sd = NULL;
     int size;
@@ -221,6 +263,42 @@ static void jpeg_put_comments(AVCodecContext *avctx, PutBitContext *p,
         av_assert1(!remaining);
     }
 
+    /* Gain map metadata; the ISO 21496-1 blob is written directly after the
+     * XMP packet, as recommended by the Ultra HDR specification */
+    sd = avctx->codec_id == AV_CODEC_ID_MJPEG ?
+         av_frame_get_side_data(frame, AV_FRAME_DATA_GAIN_MAP_PARAMS) : NULL;
+
+    const AVGainMapParams *gmp = sd ? (const AVGainMapParams *) sd->data : NULL;
+    if (sd && sd->size >= sizeof(AVGainMapParams) && want_gain_map_xmp(m, gmp)) {
+        put_marker(p, APP1);
+        flush_put_bits(p);
+        ptr = put_bits_ptr(p);
+        put_bits(p, 16, 0); /* patched later */
+        ff_put_string(p, FF_GAIN_MAP_XMP_IDENT, 1);
+        flush_put_bits(p);
+
+        /* pre-validated by ff_mjpeg_add_gain_map_size() */
+        size = ff_gain_map_params_to_xmp(gmp, put_bits_ptr(p));
+        av_assert0(size >= 0);
+        skip_put_bytes(p, size);
+        AV_WB16(ptr, 2 + sizeof(FF_GAIN_MAP_XMP_IDENT) + size);
+    }
+
+    if (sd && sd->size >= sizeof(AVGainMapParams)) {
+        put_marker(p, APP2);
+        flush_put_bits(p);
+        ptr = put_bits_ptr(p);
+        put_bits(p, 16, 0); /* patched later */
+        ff_put_string(p, AV_ISO21496_IDENTIFIER, 1);
+        flush_put_bits(p);
+
+        /* pre-validated by ff_mjpeg_add_gain_map_size() */
+        size = av_gain_map_params_to_iso21496(gmp, put_bits_ptr(p));
+        av_assert0(size >= 0);
+        skip_put_bytes(p, size);
+        AV_WB16(ptr, 2 + sizeof(AV_ISO21496_IDENTIFIER) + size);
+    }
+
     /* comment */
     if (!(avctx->flags & AV_CODEC_FLAG_BITEXACT)) {
         put_marker(p, COM);
@@ -270,6 +348,8 @@ void ff_mjpeg_init_hvsample(const AVCodecContext *avctx, int hsample[4], int vsa
         hsample[1] = 2 >> chroma_h_shift;
         hsample[2] = 2 >> chroma_h_shift;
     }
+    if (avctx->codec_id == AV_CODEC_ID_MJPEG && vsample[1] == 2)
+        vsample[0] = vsample[1] = vsample[2] = 1;
 }
 
 void ff_mjpeg_encode_picture_header(AVCodecContext *avctx, PutBitContext *pb,
@@ -282,7 +362,7 @@ void ff_mjpeg_encode_picture_header(AVCodecContext *avctx, PutBitContext *pb,
     const int lossless = !m;
     int hsample[4], vsample[4];
     int components = 3 + (avctx->pix_fmt == AV_PIX_FMT_BGRA);
-    int chroma_matrix;
+    int chroma_matrix, restart_interval = 0;
 
     ff_mjpeg_init_hvsample(avctx, hsample, vsample);
 
@@ -292,14 +372,17 @@ void ff_mjpeg_encode_picture_header(AVCodecContext *avctx, PutBitContext *pb,
     if (avctx->codec_id == AV_CODEC_ID_AMV)
         return;
 
-    jpeg_put_comments(avctx, pb, frame);
+    jpeg_put_comments(avctx, pb, frame, m);
 
     chroma_matrix = !lossless && !!memcmp(luma_intra_matrix,
                                           chroma_intra_matrix,
                                           sizeof(luma_intra_matrix[0]) * 64);
-    jpeg_table_header(avctx, pb, m, intra_matrix_permutation,
-                      luma_intra_matrix, chroma_intra_matrix, hsample,
-                      use_slices, chroma_matrix);
+    /* Restart interval of one macroblock row. */
+    if (use_slices)
+        restart_interval = ((avctx->width - 1) / (8 * hsample[0]) + 1) * (2 / vsample[0]);
+    jpeg_table_header(pb, m, intra_matrix_permutation,
+                      luma_intra_matrix, chroma_intra_matrix,
+                      restart_interval, chroma_matrix);
 
     switch (avctx->codec_id) {
     case AV_CODEC_ID_MJPEG:  put_marker(pb, SOF0 ); break;

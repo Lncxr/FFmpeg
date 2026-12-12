@@ -19,8 +19,12 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
 
+#include <inttypes.h>
+#include <string.h>
+
 #include "libavutil/aes.h"
 #include "libavutil/avstring.h"
+#include "libavutil/error.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "url.h"
@@ -72,11 +76,18 @@ static const AVOption crypto_options[] = {
     { NULL }
 };
 
+static void *crypto_child_next(void *obj, void *prev)
+{
+    CryptoContext *c = obj;
+    return prev ? NULL : c->hd;
+}
+
 static const AVClass crypto_class = {
     .class_name     = "crypto",
     .item_name      = av_default_item_name,
     .option         = crypto_options,
     .version        = LIBAVUTIL_VERSION_INT,
+    .child_next     = crypto_child_next,
 };
 
 static int set_aes_arg(URLContext *h, uint8_t **buf, int *buf_len,
@@ -156,7 +167,7 @@ static int crypto_open2(URLContext *h, const char *uri, int flags, AVDictionary 
         if (ret < 0)
             goto err;
 
-        // pass back information about the context we openned
+        // pass back information about the context we opened
         if (c->hd->is_streamed)
             h->is_streamed = c->hd->is_streamed;
     }
@@ -171,7 +182,7 @@ static int crypto_open2(URLContext *h, const char *uri, int flags, AVDictionary 
         if (ret < 0)
             goto err;
         // for write, we must be streamed
-        // - linear write only for crytpo aes-128-cbc
+        // - linear write only for crypto aes-128-cbc
         h->is_streamed = 1;
     }
 

@@ -43,7 +43,7 @@
 #define GDR_IS_RECOVERED(s)  (s->gdr_recovery_point_poc == INV_POC)
 #define GDR_SET_RECOVERED(s) (s->gdr_recovery_point_poc =  INV_POC)
 
-#define LMCS_MAX_BIT_DEPTH  12
+#define LMCS_MAX_BIT_DEPTH  16
 #define LMCS_MAX_LUT_SIZE   (1 << LMCS_MAX_BIT_DEPTH)
 #define LMCS_MAX_BIN_SIZE   16
 #define LADF_MAX_INTERVAL   5
@@ -81,7 +81,7 @@ typedef struct VVCSPS {
     uint32_t    ladf_interval_lower_bound[LADF_MAX_INTERVAL];       ///< SpsLadfIntervalLowerBound[]
     uint8_t     log2_parallel_merge_level;                          ///< sps_log2_parallel_merge_level_minus2 + 2;
     uint8_t     log2_transform_range;                               ///< Log2TransformRange
-    int8_t      chroma_qp_table[3][VVC_MAX_POINTS_IN_QP_TABLE];     ///< ChromaQpTable
+    int8_t      chroma_qp_table[3][VVC_MAX_POINTS_IN_QP_TABLE + 1]; ///< ChromaQpTable
 } VVCSPS;
 
 typedef struct DBParams {
@@ -99,8 +99,8 @@ typedef struct VVCPPS {
     uint16_t width;
     uint16_t height;
 
-    uint16_t slice_start_offset[VVC_MAX_SLICES];
-    uint16_t num_ctus_in_slice [VVC_MAX_SLICES];
+    uint32_t slice_start_offset[VVC_MAX_SLICES];
+    uint32_t num_ctus_in_slice [VVC_MAX_SLICES];
 
     uint16_t min_cb_width;
     uint16_t min_cb_height;
@@ -207,7 +207,7 @@ typedef struct VVCLMCS {
         uint16_t u16[LMCS_MAX_LUT_SIZE]; ///< for high bit-depth
     } fwd_lut, inv_lut;
 
-    uint16_t pivot[LMCS_MAX_BIN_SIZE + 1];
+    uint32_t pivot[LMCS_MAX_BIN_SIZE + 1];
     uint16_t chroma_scale_coeff[LMCS_MAX_BIN_SIZE];
 } VVCLMCS;
 
@@ -266,8 +266,9 @@ typedef struct VVCSH {
 } VVCSH;
 
 struct VVCContext;
+struct VVCFrameContext;
 
-int ff_vvc_decode_frame_ps(VVCFrameParamSets *fps, struct VVCContext *s);
+int ff_vvc_decode_frame_ps(struct VVCFrameContext *fc, struct VVCContext *s);
 int ff_vvc_decode_aps(VVCParamSets *ps, const CodedBitstreamUnit *unit);
 int ff_vvc_decode_sh(VVCSH *sh, const VVCFrameParamSets *ps, const CodedBitstreamUnit *unit);
 void ff_vvc_frame_ps_free(VVCFrameParamSets *fps);

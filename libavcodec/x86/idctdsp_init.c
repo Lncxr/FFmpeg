@@ -39,22 +39,39 @@ static const uint8_t simple_mmx_permutation[64] = {
 
 static const uint8_t idct_sse2_row_perm[8] = { 0, 4, 1, 5, 2, 6, 3, 7 };
 
+/// transposition followed by interleaving rows 0,2, then rows 1,5,
+/// then rows 4,6, then rows 7,3
+static const uint8_t transpose_shuffle_perm[64] = {
+     0, 16,  1, 49, 32, 17, 33, 48,
+     2, 18,  3, 51, 34, 19, 35, 50,
+     4, 20,  5, 53, 36, 21, 37, 52,
+     6, 22,  7, 55, 38, 23, 39, 54,
+     8, 24,  9, 57, 40, 25, 41, 56,
+    10, 26, 11, 59, 42, 27, 43, 58,
+    12, 28, 13, 61, 44, 29, 45, 60,
+    14, 30, 15, 63, 46, 31, 47, 62,
+};
+
 av_cold int ff_init_scantable_permutation_x86(uint8_t *idct_permutation,
                                               enum idct_permutation_type perm_type)
 {
-    int i;
-
     switch (perm_type) {
 #if ARCH_X86_32
     case FF_IDCT_PERM_SIMPLE:
-        for (i = 0; i < 64; i++)
+        for (int i = 0; i < 64; i++)
             idct_permutation[i] = simple_mmx_permutation[i];
         return 1;
 #endif
     case FF_IDCT_PERM_SSE2:
-        for (i = 0; i < 64; i++)
+        for (int i = 0; i < 64; i++)
             idct_permutation[i] = (i & 0x38) | idct_sse2_row_perm[i & 7];
         return 1;
+#if ARCH_X86_64
+    case FF_IDCT_PERM_TRANSPOSE_SHUFFLE:
+        for (int i = 0; i < 64; ++i)
+            idct_permutation[i] = transpose_shuffle_perm[i];
+        return 1;
+#endif
     }
 
     return 0;
@@ -64,18 +81,6 @@ av_cold void ff_idctdsp_init_x86(IDCTDSPContext *c, AVCodecContext *avctx,
                                  unsigned high_bit_depth)
 {
     int cpu_flags = av_get_cpu_flags();
-
-#if ARCH_X86_32
-    if (EXTERNAL_MMX(cpu_flags)) {
-        if (!high_bit_depth &&
-            avctx->lowres == 0 &&
-            (avctx->idct_algo == FF_IDCT_AUTO ||
-                avctx->idct_algo == FF_IDCT_SIMPLEAUTO ||
-                avctx->idct_algo == FF_IDCT_SIMPLEMMX)) {
-                c->idct      = ff_simple_idct_mmx;
-        }
-    }
-#endif
 
     if (EXTERNAL_SSE2(cpu_flags)) {
         c->put_signed_pixels_clamped = ff_put_signed_pixels_clamped_sse2;
@@ -88,14 +93,15 @@ av_cold void ff_idctdsp_init_x86(IDCTDSPContext *c, AVCodecContext *avctx,
             (avctx->idct_algo == FF_IDCT_AUTO ||
                 avctx->idct_algo == FF_IDCT_SIMPLEAUTO ||
                 avctx->idct_algo == FF_IDCT_SIMPLEMMX)) {
+                c->idct      = ff_simple_idct_sse2;
                 c->idct_put  = ff_simple_idct_put_sse2;
                 c->idct_add  = ff_simple_idct_add_sse2;
                 c->perm_type = FF_IDCT_PERM_SIMPLE;
         }
 #endif
 
-        if (ARCH_X86_64 &&
-            !high_bit_depth &&
+#if ARCH_X86_64
+        if (!high_bit_depth &&
             avctx->lowres == 0 &&
             (avctx->idct_algo == FF_IDCT_AUTO ||
                 avctx->idct_algo == FF_IDCT_SIMPLEAUTO ||
@@ -106,9 +112,11 @@ av_cold void ff_idctdsp_init_x86(IDCTDSPContext *c, AVCodecContext *avctx,
                 c->idct_add  = ff_simple_idct8_add_sse2;
                 c->perm_type = FF_IDCT_PERM_TRANSPOSE;
         }
+#endif
     }
 
-    if (ARCH_X86_64 && avctx->lowres == 0) {
+#if ARCH_X86_64
+    if (avctx->lowres == 0) {
         if (EXTERNAL_AVX(cpu_flags) &&
             !high_bit_depth &&
             (avctx->idct_algo == FF_IDCT_AUTO ||
@@ -158,4 +166,5 @@ av_cold void ff_idctdsp_init_x86(IDCTDSPContext *c, AVCodecContext *avctx,
             }
         }
     }
+#endif
 }

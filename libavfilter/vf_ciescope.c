@@ -145,10 +145,10 @@ static int query_formats(const AVFilterContext *ctx,
 {
     int ret;
 
-    if ((ret = ff_formats_ref(ff_make_format_list(in_pix_fmts), &cfg_in[0]->formats)) < 0)
+    if ((ret = ff_formats_ref(ff_make_pixel_format_list(in_pix_fmts), &cfg_in[0]->formats)) < 0)
         return ret;
 
-    if ((ret = ff_formats_ref(ff_make_format_list(out_pix_fmts), &cfg_out[0]->formats)) < 0)
+    if ((ret = ff_formats_ref(ff_make_pixel_format_list(out_pix_fmts), &cfg_out[0]->formats)) < 0)
         return ret;
 
     return 0;
@@ -1132,7 +1132,7 @@ fill_in_tongue(uint16_t*                  const pixels,
 
     /* Scan the image line by line and  fill  the  tongue  outline
        with the RGB values determined by the color system for the x-y
-       co-ordinates within the tongue.
+       coordinates within the tongue.
     */
 
     for (y = 0; y < h; ++y) {
@@ -1254,6 +1254,8 @@ static int draw_background(AVFilterContext *ctx)
 
     if ((s->f = ff_get_video_buffer(outlink, outlink->w, outlink->h)) == NULL)
         return AVERROR(ENOMEM);
+    for (int y = 0; y < outlink->h; y++)
+        memset(s->f->data[0] + y * s->f->linesize[0], 0, outlink->w * 8);
     pixels = (uint16_t *)s->f->data[0];
 
     tongue_outline(pixels, s->f->linesize[0] / 2, w, h, 65535, s->cie);

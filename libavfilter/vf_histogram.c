@@ -177,7 +177,7 @@ static int query_formats(AVFilterContext *ctx)
     }
 
     if (!ctx->inputs[0]->outcfg.formats)
-        if ((ret = ff_formats_ref(ff_make_format_list(levels_in_pix_fmts), &ctx->inputs[0]->outcfg.formats)) < 0)
+        if ((ret = ff_formats_ref(ff_make_pixel_format_list(levels_in_pix_fmts), &ctx->inputs[0]->outcfg.formats)) < 0)
             return ret;
     avff = ctx->inputs[0]->incfg.formats;
     desc = av_pix_fmt_desc_get(avff->formats[0]);
@@ -208,7 +208,7 @@ static int query_formats(AVFilterContext *ctx)
         out_pix_fmts = levels_out_yuv12_pix_fmts;
     else
         return AVERROR(EAGAIN);
-    if ((ret = ff_formats_ref(ff_make_format_list(out_pix_fmts), &ctx->outputs[0]->incfg.formats)) < 0)
+    if ((ret = ff_formats_ref(ff_make_pixel_format_list(out_pix_fmts), &ctx->outputs[0]->incfg.formats)) < 0)
         return ret;
 
     return 0;
@@ -377,6 +377,11 @@ static int config_output(AVFilterLink *outlink)
     if (!strcmp(ctx->filter->name, "thistogram"))
         s->thistogram = 1;
 
+    s->odesc = av_pix_fmt_desc_get(outlink->format);
+    s->dncomp = s->odesc->nb_components;
+    if (s->thistogram || !s->display_mode)
+        s->ncomp = FFMIN(s->ncomp, s->dncomp);
+
     for (i = 0; i < s->ncomp; i++) {
         if ((1 << i) & s->components)
             ncomp++;
@@ -392,8 +397,6 @@ static int config_output(AVFilterLink *outlink)
         outlink->h = (s->level_height + s->scale_height) * FFMAX(ncomp * (s->display_mode == 2), 1);
     }
 
-    s->odesc = av_pix_fmt_desc_get(outlink->format);
-    s->dncomp = s->odesc->nb_components;
     outlink->sample_aspect_ratio = (AVRational){1,1};
 
     return 0;
@@ -444,7 +447,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
         const int width = s->planewidth[p];
         const int mid = s->mid;
         double max_hval_log;
-        unsigned max_hval = 0;
+        unsigned max_hval = 1;
         int starty, startx;
 
         if (!((1 << k) & s->components))
@@ -480,7 +483,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
             int minh = s->histogram_size - 1, maxh = 0;
 
             if (s->slide == 2) {
-                s->x_pos = out->width - 1;
+                s->x_pos = s->width - 1;
                 for (j = 0; j < outlink->h; j++) {
                     memmove(out->data[p] + j * out->linesize[p] ,
                             out->data[p] + j * out->linesize[p] + bpp,
@@ -594,6 +597,7 @@ static int filter_frame(AVFilterLink *inlink, AVFrame *in)
     }
 
     av_frame_copy_props(out, in);
+    out->sample_aspect_ratio = outlink->sample_aspect_ratio;
     av_frame_free(&in);
     s->x_pos++;
     if (s->x_pos >= s->width) {

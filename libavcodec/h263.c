@@ -27,17 +27,19 @@
  * H.263/MPEG-4 codec.
  */
 
+#include "config.h"
+
 #include "libavutil/thread.h"
 #include "mpegvideo.h"
 #include "h263.h"
 #include "h263data.h"
 #include "h263dsp.h"
-#include "idctdsp.h"
 #include "mathops.h"
 #include "mpegpicture.h"
 #include "mpegutils.h"
 #include "rl.h"
 
+#if CONFIG_MPEGVIDEO
 static av_cold void h263_init_rl_inter(void)
 {
     static uint8_t h263_rl_inter_table[2][2 * MAX_RUN + MAX_LEVEL + 3];
@@ -49,6 +51,7 @@ av_cold void ff_h263_init_rl_inter(void)
     static AVOnce init_static_once = AV_ONCE_INIT;
     ff_thread_once(&init_static_once, h263_init_rl_inter);
 }
+#endif
 
 void ff_h263_update_motion_val(MpegEncContext * s){
     const int mb_xy = s->mb_y * s->mb_stride + s->mb_x;
@@ -93,8 +96,8 @@ void ff_h263_update_motion_val(MpegEncContext * s){
 
 void ff_h263_loop_filter(MpegEncContext * s){
     int qp_c;
-    const int linesize  = s->linesize;
-    const int uvlinesize= s->uvlinesize;
+    const ptrdiff_t   linesize = s->linesize;
+    const ptrdiff_t uvlinesize = s->uvlinesize;
     const int xy = s->mb_y * s->mb_stride + s->mb_x;
     uint8_t *dest_y = s->dest[0];
     uint8_t *dest_cb= s->dest[1];
@@ -180,7 +183,8 @@ int16_t *ff_h263_pred_motion(MpegEncContext * s, int block, int dir,
                              int *px, int *py)
 {
     int wrap;
-    int16_t *A, *B, *C, (*mot_val)[2];
+    const int16_t *A, *B, *C;
+    int16_t (*mot_val)[2];
     static const int off[4]= {2, 1, 1, -1};
 
     wrap = s->b8_stride;
@@ -217,10 +221,11 @@ int16_t *ff_h263_pred_motion(MpegEncContext * s, int block, int dir,
                 *py = A[1];
             }
         }else{ /* block==2*/
+            static const int16_t zero[2] = { 0, 0 };
             B = mot_val[ - wrap];
             C = mot_val[off[block] - wrap];
             if(s->mb_x == s->resync_mb_x) //rare
-                A[0]=A[1]=0;
+                A = zero;
 
             *px = mid_pred(A[0], B[0], C[0]);
             *py = mid_pred(A[1], B[1], C[1]);

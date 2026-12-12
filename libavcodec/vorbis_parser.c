@@ -31,6 +31,7 @@
 #include "libavutil/mem.h"
 
 #include "get_bits.h"
+#include "parser_internal.h"
 #include "xiph.h"
 #include "vorbis_parser_internal.h"
 
@@ -156,18 +157,10 @@ static int parse_setup_header(AVVorbisParseContext *s,
                               "sample from an unknown encoder)",
                               last_mode_count);
     }
-    /* We're limiting the mode count to 63 so that we know that the previous
-     * block flag will be in the first packet byte. */
-    if (last_mode_count > 63) {
-        av_log(s, AV_LOG_ERROR, "Unsupported mode count: %d\n",
-               last_mode_count);
-        ret = AVERROR_INVALIDDATA;
-        goto bad_header;
-    }
     s->mode_count = mode_count = last_mode_count;
     /* Determine the number of bits required to code the mode and turn that
      * into a bitmask to directly access the mode from the first frame byte. */
-    s->mode_mask = ((1 << (av_log2(mode_count - 1) + 1)) - 1) << 1;
+    s->mode_mask = ((1 << av_ceil_log2(mode_count)) - 1) << 1;
     /* The previous window flag is the next bit after the mode */
     s->prev_mask = (s->mode_mask | 0x1) + 1;
 
@@ -183,8 +176,8 @@ bad_header:
     return ret;
 }
 
-static int vorbis_parse_init(AVVorbisParseContext *s,
-                             const uint8_t *extradata, int extradata_size)
+int ff_vorbis_parse_init(AVVorbisParseContext *s,
+                         const uint8_t *extradata, int extradata_size)
 {
     const uint8_t *header_start[3];
     int header_len[3];
@@ -290,7 +283,7 @@ AVVorbisParseContext *av_vorbis_parse_init(const uint8_t *extradata,
     if (!s)
         return NULL;
 
-    ret = vorbis_parse_init(s, extradata, extradata_size);
+    ret = ff_vorbis_parse_init(s, extradata, extradata_size);
     if (ret < 0) {
         av_vorbis_parse_free(&s);
         return NULL;
@@ -301,24 +294,20 @@ AVVorbisParseContext *av_vorbis_parse_init(const uint8_t *extradata,
 
 #if CONFIG_VORBIS_PARSER
 
-typedef struct VorbisParseContext {
-    AVVorbisParseContext *vp;
-} VorbisParseContext;
-
 static int vorbis_parse(AVCodecParserContext *s1, AVCodecContext *avctx,
                         const uint8_t **poutbuf, int *poutbuf_size,
                         const uint8_t *buf, int buf_size)
 {
-    VorbisParseContext *s = s1->priv_data;
+    AVVorbisParseContext *s = s1->priv_data;
     int duration;
 
-    if (!s->vp && avctx->extradata && avctx->extradata_size) {
-        s->vp = av_vorbis_parse_init(avctx->extradata, avctx->extradata_size);
+    if (!s->extradata_parsed && avctx->extradata && avctx->extradata_size) {
+        ff_vorbis_parse_init(s, avctx->extradata, avctx->extradata_size);
     }
-    if (!s->vp)
+    if (!s->valid_extradata)
         goto end;
 
-    if ((duration = av_vorbis_parse_frame(s->vp, buf, buf_size)) >= 0)
+    if ((duration = av_vorbis_parse_frame(s, buf, buf_size)) >= 0)
         s1->duration = duration;
 
 end:
@@ -329,16 +318,9 @@ end:
     return buf_size;
 }
 
-static void vorbis_parser_close(AVCodecParserContext *ctx)
-{
-    VorbisParseContext *s = ctx->priv_data;
-    av_vorbis_parse_free(&s->vp);
-}
-
-const AVCodecParser ff_vorbis_parser = {
-    .codec_ids      = { AV_CODEC_ID_VORBIS },
-    .priv_data_size = sizeof(VorbisParseContext),
-    .parser_parse   = vorbis_parse,
-    .parser_close   = vorbis_parser_close,
+const FFCodecParser ff_vorbis_parser = {
+    PARSER_CODEC_LIST(AV_CODEC_ID_VORBIS),
+    .priv_data_size = sizeof(AVVorbisParseContext),
+    .parse          = vorbis_parse,
 };
 #endif /* CONFIG_VORBIS_PARSER */

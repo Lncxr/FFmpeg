@@ -29,6 +29,7 @@
 
 #include <stdint.h>
 
+#include "libavutil/attributes.h"
 #include "libavutil/avutil.h"
 #include "libavutil/error.h"
 #include "libavutil/log.h"
@@ -48,6 +49,7 @@
 #include "mpegutils.h"
 #include "parser.h"
 #include "libavutil/refstruct.h"
+#include "parser_internal.h"
 #include "startcode.h"
 
 typedef struct H264ParseContext {
@@ -65,7 +67,43 @@ typedef struct H264ParseContext {
     int parse_last_mb;
     int64_t reference_dts;
     int last_frame_num, last_picture_structure;
+    int recovered;
+    /* The frame_num of the pending recovery point, -1 when none is
+     * pending. */
+    int recovery_frame;
 } H264ParseContext;
+
+/**
+ * Track recovery as the decoder does: a picture is whole from an IDR picture
+ * on, or from the reference picture whose frame_num is recovery_frame_cnt
+ * after that of the recovery point.
+ */
+static void update_recovery(H264ParseContext *p, const H2645NAL *nal,
+                            const SPS *sps)
+{
+    int frame_num = p->poc.frame_num;
+    int cnt       = p->sei.recovery_point.recovery_frame_cnt;
+    int bits      = sps->log2_max_frame_num;
+
+    if (nal->type == H264_NAL_IDR_SLICE) {
+        p->recovered      = 1;
+        p->recovery_frame = -1;
+        return;
+    }
+    if (p->recovered == 1)
+        return;
+    // A nearer recovery point shortens a pending one.
+    if (cnt >= 0 &&
+        (p->recovery_frame < 0 ||
+         av_zero_extend(p->recovery_frame - frame_num, bits) > cnt)) {
+        p->recovery_frame = av_zero_extend(frame_num + cnt, bits);
+        p->recovered      = 0;
+    }
+    if (p->recovery_frame == frame_num && nal->ref_idc) {
+        p->recovered      = 1;
+        p->recovery_frame = -1;
+    }
+}
 
 static int find_start_code(const uint8_t *buf, int buf_size,
                                   int buf_index, int next_avc)
@@ -223,6 +261,9 @@ static int scan_mmco_reset(AVCodecParserContext *s, GetBitContext *gb,
     if (get_bits1(gb)) { // adaptive_ref_pic_marking_mode_flag
         int i;
         for (i = 0; i < H264_MAX_MMCO_COUNT; i++) {
+            if (get_bits_left(gb) < 1)
+                return AVERROR_INVALIDDATA;
+
             MMCOOpcode opcode = get_ue_golomb_31(gb);
             if (opcode > (unsigned) MMCO_LONG) {
                 av_log(logctx, AV_LOG_ERROR,
@@ -247,6 +288,54 @@ static int scan_mmco_reset(AVCodecParserContext *s, GetBitContext *gb,
 }
 
 /**
+ * Check whether a slice is the first slice of the field of opposite
+ * parity to the field picture already parsed, and derive its POC if possible.
+ */
+static int parse_second_field(const H264ParseContext *p, H2645NAL *nal,
+                              int *second_poc)
+{
+    GetBitContext *gb = &nal->gb;
+    H264POCContext poc = p->poc;
+    int field_poc[2] = { INT_MAX, INT_MAX };
+    int picture_structure, pic_poc;
+    const SPS *sps;
+    unsigned int pps_id;
+
+    if (get_ue_golomb_long(gb)) // first_mb_in_slice
+        return 0;
+    get_ue_golomb_31(gb);       // slice_type
+    pps_id = get_ue_golomb(gb);
+    if (pps_id >= MAX_PPS_COUNT || !p->ps.pps_list[pps_id])
+        return 0;
+    sps = p->ps.pps_list[pps_id]->sps;
+    if (sps->residual_color_transform_flag)
+        skip_bits(gb, 2);       // colour_plane_id
+    poc.frame_num = get_bits(gb, sps->log2_max_frame_num);
+    if (poc.frame_num != p->poc.prev_frame_num ||
+        sps->frame_mbs_only_flag || !get_bits1(gb)) // field_pic_flag
+        return 0;
+    picture_structure = PICT_TOP_FIELD + get_bits1(gb); // bottom_field_flag
+    if (picture_structure == p->picture_structure || get_bits_left(gb) < 0)
+        return 0;
+
+    /* Derive display order without changing the first field's parser state. */
+    if (nal->type == H264_NAL_IDR_SLICE) {
+        poc.prev_frame_num = poc.prev_frame_num_offset = 0;
+        poc.prev_poc_msb = poc.prev_poc_lsb = 0;
+        get_ue_golomb_long(gb); // idr_pic_id
+    }
+    if (sps->poc_type == 0)
+        poc.poc_lsb = get_bits(gb, sps->log2_max_poc_lsb);
+    if (sps->poc_type == 1 && !sps->delta_pic_order_always_zero_flag)
+        poc.delta_poc[0] = get_se_golomb(gb);
+    if (sps == p->ps.sps && get_bits_left(gb) >= 0 &&
+        ff_h264_init_poc(field_poc, &pic_poc, sps, &poc,
+                         picture_structure, nal->ref_idc) >= 0)
+        *second_poc = pic_poc;
+    return 1;
+}
+
+/**
  * Parse NAL units of found picture and decode some basic information.
  *
  * @param s parser context.
@@ -265,6 +354,7 @@ static inline int parse_nal_units(AVCodecParserContext *s,
     unsigned int pps_id;
     unsigned int slice_type;
     int state = -1, got_reset = 0;
+    int first_field = 0;
     int q264 = buf_size >=4 && !memcmp("Q264", buf, 4);
     int field_poc[2];
     int ret;
@@ -309,6 +399,7 @@ static inline int parse_nal_units(AVCodecParserContext *s,
         switch (state & 0x1f) {
         case H264_NAL_SLICE:
         case H264_NAL_IDR_SLICE:
+        case H264_NAL_DPA:
             // Do not walk the whole buffer just to decode slice header
             if ((state & 0x1f) == H264_NAL_IDR_SLICE || ((state >> 5) & 0x3) == 0) {
                 /* IDR or disposable slice
@@ -326,7 +417,14 @@ static inline int parse_nal_units(AVCodecParserContext *s,
         if (consumed < 0)
             break;
 
-        buf_index += consumed;
+        /* A capped slice-header read may end inside the next start code. */
+        if (consumed == src_length && src_length < next_avc - buf_index) {
+            if (p->is_avc)
+                buf_index = next_avc;
+            else
+                buf_index += consumed - 3;
+        } else
+            buf_index += consumed;
 
         ret = init_get_bits8(&nal.gb, nal.data, nal.size);
         if (ret < 0)
@@ -334,6 +432,37 @@ static inline int parse_nal_units(AVCodecParserContext *s,
         get_bits1(&nal.gb);
         nal.ref_idc = get_bits(&nal.gb, 2);
         nal.type    = get_bits(&nal.gb, 5);
+
+        if (first_field) {
+            int second_poc = INT_MAX;
+
+            /* The packet also holds the second field of the pair. */
+            if ((nal.type == H264_NAL_SLICE     ||
+                 nal.type == H264_NAL_IDR_SLICE ||
+                 nal.type == H264_NAL_DPA) &&
+                parse_second_field(p, &nal, &second_poc)) {
+                s->repeat_pict++;
+                s->field_order = AV_FIELD_UNKNOWN;
+                if (!got_reset && nal.ref_idc &&
+                    !(p->ps.sps->pic_struct_present_flag &&
+                      p->sei.picture_timing.present &&
+                      (p->sei.picture_timing.ct_type & 3) == 1) &&
+                    second_poc != INT_MAX &&
+                    second_poc != s->output_picture_number) {
+                    if (p->picture_structure == PICT_TOP_FIELD)
+                        s->field_order = s->output_picture_number < second_poc ?
+                                         AV_FIELD_TT : AV_FIELD_TB;
+                    else
+                        s->field_order = s->output_picture_number < second_poc ?
+                                         AV_FIELD_BB : AV_FIELD_BT;
+                }
+                s->picture_structure = AV_PICTURE_STRUCTURE_FRAME;
+                break;
+            }
+            /* Keep the parameter sets the second field may refer to. */
+            if (nal.type != H264_NAL_SPS && nal.type != H264_NAL_PPS)
+                continue;
+        }
 
         switch (nal.type) {
         case H264_NAL_SPS:
@@ -353,8 +482,9 @@ static inline int parse_nal_units(AVCodecParserContext *s,
             p->poc.prev_frame_num_offset = 0;
             p->poc.prev_poc_msb          =
             p->poc.prev_poc_lsb          = 0;
-        /* fall through */
+            av_fallthrough;
         case H264_NAL_SLICE:
+        case H264_NAL_DPA:                // starts with a slice header too
             get_ue_golomb_long(&nal.gb);  // skip first_mb_in_slice
             slice_type   = get_ue_golomb_31(&nal.gb);
             s->pict_type = ff_h264_golomb_to_pict_type[slice_type % 5];
@@ -383,6 +513,7 @@ static inline int parse_nal_units(AVCodecParserContext *s,
                 s->key_frame = 1;
 
             p->poc.frame_num = get_bits(&nal.gb, sps->log2_max_frame_num);
+            update_recovery(p, &nal, sps);
 
             s->coded_width  = 16 * sps->mb_width;
             s->coded_height = 16 * sps->mb_height;
@@ -418,6 +549,7 @@ static inline int parse_nal_units(AVCodecParserContext *s,
 
             if (sps->frame_mbs_only_flag) {
                 p->picture_structure = PICT_FRAME;
+                s->field_order = AV_FIELD_PROGRESSIVE;
             } else {
                 if (get_bits1(&nal.gb)) { // field_pic_flag
                     p->picture_structure = PICT_TOP_FIELD + get_bits1(&nal.gb); // bottom_field_flag
@@ -531,13 +663,21 @@ static inline int parse_nal_units(AVCodecParserContext *s,
                         s->field_order = AV_FIELD_PROGRESSIVE;
                         break;
                     }
+                    /* Field POCs take precedence, as in the decoder. */
+                    if (s->field_order != AV_FIELD_PROGRESSIVE &&
+                        field_poc[0] != field_poc[1])
+                        s->field_order = field_poc[0] < field_poc[1] ?
+                                         AV_FIELD_TT : AV_FIELD_BB;
                 } else {
                     if (field_poc[0] < field_poc[1])
                         s->field_order = AV_FIELD_TT;
                     else if (field_poc[0] > field_poc[1])
                         s->field_order = AV_FIELD_BB;
-                    else
-                        s->field_order = AV_FIELD_PROGRESSIVE;
+                    else if (sps->mb_aff) {
+                        /* Default to top field first
+                         * This is the same as what the decoder does */
+                        s->field_order = AV_FIELD_TT;
+                    }
                 }
             } else {
                 if (p->picture_structure == PICT_TOP_FIELD)
@@ -566,11 +706,19 @@ static inline int parse_nal_units(AVCodecParserContext *s,
                           sps->num_units_in_tick * 2, den, 1 << 30);
             }
 
+            /* A complete frame starting with a field picture may hold
+             * both fields of the pair, look for the second one. */
+            if ((s->flags & PARSER_FLAG_COMPLETE_FRAMES) &&
+                p->picture_structure != PICT_FRAME) {
+                first_field = 1;
+                break;
+            }
+
             av_freep(&rbsp.rbsp_buffer);
             return 0; /* no need to evaluate the rest */
         }
     }
-    if (q264) {
+    if (first_field || q264) {
         av_freep(&rbsp.rbsp_buffer);
         return 0;
     }
@@ -647,8 +795,12 @@ static int h264_parse(AVCodecParserContext *s,
                 s->dts = av_sat_add64(p->reference_dts, av_rescale(s->dts_ref_dts_delta, num, den));
             }
 
-            if (p->reference_dts != AV_NOPTS_VALUE && s->pts == AV_NOPTS_VALUE)
-                s->pts = s->dts + av_rescale(s->pts_dts_delta, num, den);
+            if (p->reference_dts != AV_NOPTS_VALUE && s->pts == AV_NOPTS_VALUE) {
+                int64_t pts_dts_delta = av_rescale(s->pts_dts_delta, num, den);
+                uint64_t pts = (uint64_t)s->dts + pts_dts_delta;
+                if (pts == av_sat_add64(s->dts, pts_dts_delta))
+                    s->pts = pts;
+            }
 
             if (s->dts_sync_point > 0)
                 p->reference_dts = s->dts; // new reference
@@ -660,7 +812,7 @@ static int h264_parse(AVCodecParserContext *s,
     return next;
 }
 
-static void h264_close(AVCodecParserContext *s)
+static av_cold void h264_close(AVCodecParserContext *s)
 {
     H264ParseContext *p = s->priv_data;
     ParseContext *pc = &p->pc;
@@ -671,20 +823,30 @@ static void h264_close(AVCodecParserContext *s)
     ff_h264_ps_uninit(&p->ps);
 }
 
+static int h264_full_picture(const AVCodecParserContext *s)
+{
+    const H264ParseContext *p = s->priv_data;
+
+    return p->recovered;
+}
+
 static av_cold int init(AVCodecParserContext *s)
 {
     H264ParseContext *p = s->priv_data;
 
     p->reference_dts = AV_NOPTS_VALUE;
     p->last_frame_num = INT_MAX;
+    p->recovered = -1;
+    p->recovery_frame = -1;
     ff_h264dsp_init(&p->h264dsp, 8, 1);
     return 0;
 }
 
-const AVCodecParser ff_h264_parser = {
-    .codec_ids      = { AV_CODEC_ID_H264 },
+const FFCodecParser ff_h264_parser = {
+    PARSER_CODEC_LIST(AV_CODEC_ID_H264),
     .priv_data_size = sizeof(H264ParseContext),
-    .parser_init    = init,
-    .parser_parse   = h264_parse,
-    .parser_close   = h264_close,
+    .init           = init,
+    .parse          = h264_parse,
+    .close          = h264_close,
+    .full_picture   = h264_full_picture,
 };

@@ -22,6 +22,7 @@
 
 #include "config_components.h"
 
+#include "libavutil/attributes.h"
 #include "libavutil/mem.h"
 #include "hwaccel_internal.h"
 #include "mpegvideodec.h"
@@ -285,7 +286,7 @@ static int vaapi_vc1_start_frame(AVCodecContext *avctx,
             .broken_link                   = v->broken_link,
             .closed_entry                  = v->closed_entry,
             .panscan_flag                  = v->panscanflag,
-            .loopfilter                    = s->loop_filter,
+            .loopfilter                    = v->loop_filter,
         },
         .conditional_overlap_flag          = v->condover,
         .fast_uvmc_flag                    = v->fastuvmc,
@@ -379,7 +380,7 @@ static int vaapi_vc1_start_frame(AVCodecContext *avctx,
     case AV_PICTURE_TYPE_B:
         if (s->next_pic.ptr)
             pic_param.backward_reference_picture = ff_vaapi_get_surface_id(s->next_pic.ptr->f);
-        // fall-through
+        av_fallthrough;
     case AV_PICTURE_TYPE_P:
         if (s->last_pic.ptr)
             pic_param.forward_reference_picture = ff_vaapi_get_surface_id(s->last_pic.ptr->f);
@@ -417,7 +418,7 @@ static int vaapi_vc1_start_frame(AVCodecContext *avctx,
                 ff_bp[2] = pic_param.bitplane_present.flags.bp_forward_mb ? v->forward_mb_plane : NULL;
                 break;
             }
-            /* fall-through (BI-type) */
+            av_fallthrough; // (BI-type)
         case AV_PICTURE_TYPE_I:
             ff_bp[0] = pic_param.bitplane_present.flags.bp_field_tx   ? v->fieldtx_plane      : NULL;
             ff_bp[1] = pic_param.bitplane_present.flags.bp_ac_pred    ? v->acpred_plane       : NULL;
@@ -490,7 +491,7 @@ static int vaapi_vc1_decode_slice(AVCodecContext *avctx, const uint8_t *buffer, 
         .slice_data_size         = size,
         .slice_data_offset       = 0,
         .slice_data_flag         = VA_SLICE_DATA_FLAG_ALL,
-        .macroblock_offset       = get_bits_count(&s->gb),
+        .macroblock_offset       = get_bits_count(&v->gb),
         .slice_vertical_position = s->mb_y % mb_height,
     };
 
@@ -515,6 +516,7 @@ const FFHWAccel ff_wmv3_vaapi_hwaccel = {
     .end_frame            = &vaapi_vc1_end_frame,
     .decode_slice         = &vaapi_vc1_decode_slice,
     .frame_priv_data_size = sizeof(VAAPIDecodePicture),
+    .free_frame_priv      = &ff_vaapi_decode_free_frame_priv,
     .init                 = &ff_vaapi_decode_init,
     .uninit               = &ff_vaapi_decode_uninit,
     .frame_params         = &ff_vaapi_common_frame_params,
@@ -532,6 +534,7 @@ const FFHWAccel ff_vc1_vaapi_hwaccel = {
     .end_frame            = &vaapi_vc1_end_frame,
     .decode_slice         = &vaapi_vc1_decode_slice,
     .frame_priv_data_size = sizeof(VAAPIDecodePicture),
+    .free_frame_priv      = &ff_vaapi_decode_free_frame_priv,
     .init                 = &ff_vaapi_decode_init,
     .uninit               = &ff_vaapi_decode_uninit,
     .frame_params         = &ff_vaapi_common_frame_params,

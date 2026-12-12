@@ -51,7 +51,7 @@ static int vaapi_mpeg4_start_frame(AVCodecContext *avctx,
                                    av_unused uint32_t size)
 {
     Mpeg4DecContext *ctx = avctx->priv_data;
-    MpegEncContext *s = &ctx->m;
+    MPVContext *const s = &ctx->h.c;
     VAAPIDecodePicture *pic = s->cur_pic.ptr->hwaccel_picture_private;
     VAPictureParameterBufferMPEG4 pic_param;
     int i, err;
@@ -72,7 +72,7 @@ static int vaapi_mpeg4_start_frame(AVCodecContext *avctx,
             .sprite_warping_accuracy      = ctx->sprite_warping_accuracy,
             .quant_type                   = ctx->mpeg_quant,
             .quarter_sample               = s->quarter_sample,
-            .data_partitioned             = s->data_partitioning,
+            .data_partitioned             = ctx->h.data_partitioning,
             .reversible_vlc               = ctx->rvlc,
             .resync_marker_disable        = !ctx->resync_marker,
         },
@@ -157,8 +157,8 @@ fail:
 
 static int vaapi_mpeg4_decode_slice(AVCodecContext *avctx, const uint8_t *buffer, uint32_t size)
 {
-    MpegEncContext *s = avctx->priv_data;
-    VAAPIDecodePicture *pic = s->cur_pic.ptr->hwaccel_picture_private;
+    H263DecContext *const h = avctx->priv_data;
+    VAAPIDecodePicture *pic = h->c.cur_pic.ptr->hwaccel_picture_private;
     VASliceParameterBufferMPEG4 slice_param;
     int err;
 
@@ -166,9 +166,9 @@ static int vaapi_mpeg4_decode_slice(AVCodecContext *avctx, const uint8_t *buffer
         .slice_data_size   = size,
         .slice_data_offset = 0,
         .slice_data_flag   = VA_SLICE_DATA_FLAG_ALL,
-        .macroblock_offset = get_bits_count(&s->gb) % 8,
+        .macroblock_offset = get_bits_count(&h->gb) % 8,
         .macroblock_number = 0,
-        .quant_scale       = s->qscale,
+        .quant_scale       = h->c.qscale,
     };
 
     err = ff_vaapi_decode_make_slice_buffer(avctx, pic,
@@ -192,6 +192,7 @@ const FFHWAccel ff_mpeg4_vaapi_hwaccel = {
     .end_frame            = &vaapi_mpeg4_end_frame,
     .decode_slice         = &vaapi_mpeg4_decode_slice,
     .frame_priv_data_size = sizeof(VAAPIDecodePicture),
+    .free_frame_priv      = &ff_vaapi_decode_free_frame_priv,
     .init                 = &ff_vaapi_decode_init,
     .uninit               = &ff_vaapi_decode_uninit,
     .frame_params         = &ff_vaapi_common_frame_params,
@@ -210,6 +211,7 @@ const FFHWAccel ff_h263_vaapi_hwaccel = {
     .end_frame            = &vaapi_mpeg4_end_frame,
     .decode_slice         = &vaapi_mpeg4_decode_slice,
     .frame_priv_data_size = sizeof(VAAPIDecodePicture),
+    .free_frame_priv      = &ff_vaapi_decode_free_frame_priv,
     .init                 = &ff_vaapi_decode_init,
     .uninit               = &ff_vaapi_decode_uninit,
     .frame_params         = &ff_vaapi_common_frame_params,

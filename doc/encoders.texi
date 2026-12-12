@@ -44,6 +44,13 @@ Set quality for variable bit rate (VBR) mode. This option is valid only using
 the @command{ffmpeg} command-line tool. For library interface users, use
 @option{global_quality}.
 
+With the default @samp{nmr} coder, VBR holds a constant noise-to-mask target
+and lets the bitrate follow the content. Higher values are finer: @code{1}
+lands near 128 kbps for typical stereo music, and each doubling of the value
+raises the rate by roughly a third; values above about 6 make no further
+difference. A quality setting takes precedence over @option{b} and
+@option{aac_rc}.
+
 @item cutoff
 Set cutoff frequency. If unspecified will allow the encoder to dynamically
 adjust the cutoff to improve clarity on low bitrates.
@@ -76,6 +83,22 @@ Uses a cheaper version of twoloop algorithm that doesn't try to do as many
 clever adjustments. Worse with low bitrates (less than 64kbps), but is better
 and much faster at higher bitrates.
 
+@end table
+
+@item aac_rc
+Rate-control mode of the @samp{nmr} coder when a bitrate is set with @option{b}
+(other coders ignore it; @option{q} takes precedence). Possible values:
+
+@table @samp
+@item cbr
+Constant bitrate within the decoder's bit reservoir. This is the default.
+
+@item abr
+Average bitrate: a constant-quality target, as in VBR, whose set-point a slow
+servo moves to meet @option{b} over the length of the stream. Local quality
+stays constant, so short files and individual passages can deviate from the
+requested rate; the average converges over minutes rather than seconds. Below
+roughly 56 kbps stereo the rate lands above the request; use @samp{cbr} there.
 @end table
 
 @item aac_ms
@@ -598,6 +621,18 @@ and slightly improves compression.
 
 @end table
 
+@section g723_1
+
+ITU-T G.723.1 encoder, 6.3 kbit/s only.
+
+@subsection Options
+
+@table @option
+@item highpass @var{boolean}
+Remove the DC component of the input with a high-pass filter. Enabled by
+default; disable it for input that is already filtered.
+@end table
+
 @anchor{opusenc}
 @section opus
 
@@ -802,6 +837,58 @@ ffmpeg -i input.wav -c:a libfdk_aac -profile:a aac_he -b:a 64k output.m4a
 @end example
 @end itemize
 
+@section libfdk-xhe-aac
+
+libfdk-xhe-aac (Extended High-Efficiency Advanced Audio Coding) encoder wrapper.
+
+The libfdk-xhe-aac library is based on the Fraunhofer FDK Extended High
+Efficiency AAC Encoder Software code from the Android project.
+
+Requires the presence of the libfdk-xhe-aac headers and library during
+configuration. You need to explicitly configure the build with
+@code{--enable-libfdk-xhe-aac}. The library is also incompatible with GPL,
+so if you allow the use of GPL, you should configure with
+@code{--enable-gpl --enable-nonfree --enable-libfdk-xhe-aac}.
+
+@subsection Options
+
+The following are private options of the libfdk_xhe_aac encoder.
+
+@table @option
+@item vbr
+Set VBR mode, from 0 to 6. 0 is lowest quality and 6 is highest quality.
+A value of -1 will disable VBR, and CBR (Constant Bit Rate) is enabled.
+
+If not set, the default is CBR.
+
+@item live_loudness_level
+Set the expected loudness level of the stream, between -31 and -10
+dB LUFS. Defaults to -24 dB LUFS if not set.
+
+@item rap_length
+The duration between encoded Random Access Points in the bitstream.
+
+@item stream_id
+A unique ID of the encoded stream within an adaptation set. The ID
+is embedded into the encoded bitstream.
+
+If not set, the encoder tries to generate a hopefully unique ID for
+the stream.
+@end table
+
+In order to do two pass encoding (where the first pass measures the
+loudness of the stream, and the second pass uses that information
+for accurately preserving the dynamics of the stream), invoke ffmpeg
+e.g. like this:
+
+@example
+ffmpeg -i input.wav -c:a libfdk_xhe_aac -pass 1 -f null -
+ffmpeg -i input.wav -c:a libfdk_xhe_aac -pass 2 out.m4a
+@end example
+
+Doing two pass encoding is the recommended way to use the libfdk_xhe_aac
+encoder.
+
 @anchor{liblc3-enc}
 @section liblc3
 
@@ -894,6 +981,12 @@ while producing the worst quality.
 @item cutoff (@emph{--lowpass})
 Set lowpass cutoff frequency. If unspecified, the encoder dynamically
 adjusts the cutoff.
+
+@item strict (@emph{--strictly-enforce-ISO})
+Enable LAME's strict ISO buffer constraints when set to @samp{strict} or
+@samp{very}. Other values leave LAME's default buffer constraints unchanged.
+This can improve compatibility with some decoders, at the cost of reduced
+bit reservoir usage.
 
 @item reservoir
 Enable use of bit reservoir when set to 1. Default value is 1. LAME
@@ -1038,12 +1131,16 @@ forces a wideband cutoff for bitrates < 15 kbps, unless CELT-only
 Set channel mapping family to be used by the encoder. The default value of -1
 uses mapping family 0 for mono and stereo inputs, and mapping family 1
 otherwise. The default also disables the surround masking and LFE bandwidth
-optimzations in libopus, and requires that the input contains 8 channels or
+optimizations in libopus, and requires that the input contains 8 channels or
 fewer.
 
 Other values include 0 for mono and stereo, 1 for surround sound with masking
 and LFE bandwidth optimizations, and 255 for independent streams with an
 unspecified channel layout.
+
+@item dtx (N.A.)
+Allow discontinuous transmission when set to 1. The default value is 0
+(disabled).
 
 @item apply_phase_inv (N.A.) (requires libopus >= 1.2)
 If set to 0, disables the use of phase inversion for intensity stereo,
@@ -1085,6 +1182,11 @@ The following options are supported by the libshine wrapper. The
 @item b (@emph{-b})
 Set bitrate expressed in bits/s for CBR. @command{shineenc} @option{-b} option
 is expressed in kilobits/s.
+
+@item compression_level (@emph{-Q})
+Set the quality with shine 4.0 and later: @samp{0} is the fast path without
+the psychoacoustic model, @samp{1} enables the model and is the default.
+Ignored with shine 3.x.
 
 @end table
 
@@ -1262,6 +1364,17 @@ Use the default huffman tables. This is the default strategy.
 Compute and use optimal huffman tables.
 
 @end table
+
+@item intra_dc_precision @var{integer}
+Set the precision of the DC coefficient minus 8. Valid range is 0 to 3.
+Higher values quantize DC more finely as the DC entry of the written
+quantization table is 8 >> @var{intra_dc_precision} so 3 gives a DC
+quantizer of 1. Default is 0 which keeps the previous fixed DC
+quantizer of 8.
+
+Combined with @code{-q:v 1} and an @code{intra_matrix} of all 8s,
+a value of 3 produces a quantization table of all ones.
+
 @end table
 
 @anchor{wavpackenc}
@@ -1391,7 +1504,9 @@ The following options are supported by FFmpeg's FFv1 encoder.
 
 @table @option
 @item context
-Sets the context size, 0 (default) is small, 1 is big.
+Sets the context size, 0 (default) is small, 1 is big, 2 is minimal.
+The minimal context set compresses better when coding many slices, as each
+slice has too little data for larger context sets to adapt to.
 
 @item coder
 Set the coder,
@@ -1876,6 +1991,38 @@ Enable interintra compound. Default is true.
 @item enable-smooth-interintra (@emph{boolean}) (Requires libaom >= v2.0.0)
 Enable smooth interintra mode. Default is true.
 
+@item qpfile @var{filename}
+Read per-frame QP offsets from @var{filename} and pass them to libaom as
+a region-of-interest map. libaom applies the map only in one-pass encoding
+with @option{usage} @samp{realtime}, an effective @option{cpu-used} of at
+least 7, and @option{lag-in-frames} 0, the default for realtime usage;
+other settings are refused. Speeds above 8 can be selected through
+@option{aom-params} when supported by the linked libaom.
+
+The file is plain text. Each record starts with a header line
+@samp{@var{frame} @var{type} @var{qp}}, where @var{frame} is the 0-based
+input frame number, strictly increasing from record to record.
+@var{type} is @samp{I}, @samp{P} or @samp{B} in either case, and
+@var{qp} is an integer from 0 to 63; both are checked but not used.
+Frame numbers go up to 4294967295, and a file holds at most 1048576 records.
+Zero or more lines of whitespace-separated integer offsets follow,
+one line per row of 16x16 blocks and one value per block column; the grid
+must match the video size rounded up to 16 pixels. Offsets are clipped to
+the range -12 to 12. Lines holding only spaces or tabs and lines starting with
+@samp{#} are skipped; a line with a NUL byte is refused. A frame uses the last
+record whose number is not greater than its own; a record without offset lines,
+or no record yet, clears the map. libaom takes at most 8 distinct offsets per
+frame; when a frame holds more, they are quantized to 8 evenly spaced values.
+The offsets are deltas on libaom's 0 to 63 quantizer scale; libaom converts each
+to a quantizer index delta, so an offset of 12 becomes 48. While a map is
+enabled, libaom does not run its cyclic-refresh adaptive quantization
+(@option{aq-mode} 3). Up to at least version 3.15.3, libaom checks each
+distinct offset of a frame against the quantizer index of the previous one
+instead of the frame's base index, so near the ends of the quantizer index
+range an offset can be changed or dropped.
+
+Requires at least libaom 3.13.0.
+
 @item aom-params
 Set libaom options using a list of @var{key}=@var{value} pairs separated
 by ":". For a list of supported options, see @command{aomenc --help} under the
@@ -1990,9 +2137,97 @@ Set log2 of the number of rows of tiles to use (0-6).
 @item tile_columns
 Set log2 of the number of columns of tiles to use (0-4).
 
+@item qpfile @var{filename}
+Read per-frame QP offsets from @var{filename} and pass them to SVT-AV1 as
+region-of-interest map events. SVT-AV1 applies the maps only with CRF or
+constant-QP rate control, so the option is refused unless the effective
+rate-control mode is 0: a target bit rate set with @option{b} selects
+another mode unless @option{crf} or @option{qp} is also set above 0, and
+@samp{rc} in @option{svtav1-params} overrides both. Internal scaling, a
+@samp{superres-mode} or @samp{resize-mode} other than 0 in
+@option{svtav1-params}, is refused too: SVT-AV1 would apply the map to the
+scaled frame with the layout of the full-size frame, moving the offsets to
+other superblocks. The first pass of a two-pass encode, the @code{pass1}
+flag or @samp{pass=1} in @option{svtav1-params}, is refused as well:
+SVT-AV1 can encode that pass at a reduced size and would then read the map
+with the layout of the reduced frame.
+
+The file is plain text. Each record starts with a header line
+@samp{@var{frame} @var{type} @var{qp}}, where @var{frame} is the 0-based
+input frame number, strictly increasing from record to record.
+@var{type} is @samp{I}, @samp{P} or @samp{B} in either case, and
+@var{qp} is an integer from 0 to 63; both are checked but not used.
+Frame numbers go up to 4294967295, and a file holds at most 1048576 records.
+Zero or more lines of whitespace-separated integer offsets follow,
+one line per row of 16x16 blocks and one value per block column; the grid
+must match the video size rounded up to 16 pixels. Offsets are clipped to
+the range -12 to 12. Lines holding only spaces or tabs and lines starting with
+@samp{#} are skipped; a line with a NUL byte is refused. A frame uses the last
+record whose number is not greater than its own. SVT-AV1 keeps each map
+until the next event, so an event is sent only when the record a frame uses
+differs from the one last sent, normally on the frame of the record; a
+record without offset lines sends a neutral map. The offsets are AV1
+quantizer index deltas, so the same offset changes the quality less than
+with libaom-av1.
+
+The ROI map contains one value per 64x64 cell: the offsets of up to
+sixteen 16x16 blocks are averaged, and each frame's averages are mapped
+to at most 8 segment values. A region smaller than a cell can disappear
+through averaging. When SVT-AV1 uses 128x128 superblocks, a coded block
+spanning multiple map cells selects the coarsest mapped offset among
+those cells, subject to the library's quantizer-range adjustments.
+The maps replace SVT-AV1's segmentation-based adaptive quantization
+(@samp{aq-mode=1}) for the rest of the encode: a neutral map ends the
+offsets but does not bring that adaptive quantization back.
+
+Requires at least SVT-AV1 1.6.0.
+
 @item svtav1-params
 Set SVT-AV1 options using a list of @var{key}=@var{value} pairs separated
 by ":". See the SVT-AV1 encoder user guide for a list of accepted parameters.
+
+@end table
+
+@section libsvtjpegxs
+
+SVT-JPEG-XS encoder wrapper.
+
+Requires the presence of the SVT-JPEG-XS headers and library during configuration.
+You need to explicitly configure the build with @code{--enable-libsvtjpegxs}.
+
+@subsection Options
+
+@table @option
+@item decomp_v
+Set vertical decomposition level
+@item decomp_h
+Set horizontal decomposition level
+
+@item quantization
+Set the quantization algorithm.
+@table @samp
+@item deadzone
+@item uniform
+@end table
+
+@item coding-signs
+Enable Signs handling strategy
+@table @samp
+@item disable
+@item fast
+@item full
+@end table
+
+@item coding-sigf
+Enable Significance coding
+
+@item coding-vpred
+Enable Vertical Prediction coding
+@table @samp
+@item disable
+@item no_residuals
+@item no_coeffs
+@end table
 
 @end table
 
@@ -2569,6 +2804,93 @@ Text-like
 
 @end table
 
+@section libastcenc
+
+ARM ASTC Encoder wrapper.
+
+This encoder requires the Arm ASTC Encoder (astc-encoder) library version
+5.4 or newer, which provides high-quality GPU texture compression to the
+ASTC format, installed as @code{astcenc/astcenc.h} next to a library that
+@code{-lastcenc} finds. Pass @code{--enable-version3} together with
+@code{--enable-libastcenc} to configure.
+
+The encoder supports both LDR (8-bit RGBA/RGB) and HDR (float/half RGBA)
+input. When float or half input is detected with an LDR profile, the
+profile is automatically promoted to HDR RGB with LDR alpha
+(@code{HDR_RGB_LDR_A}); an explicitly selected HDR profile is kept.
+
+The raw bitstream can be packaged in the @file{.astc} container (16-byte
+header + compressed blocks) or in the Khronos Texture 1.0 container
+(@file{.ktx}). This implementation writes LDR 2D textures only through the
+@file{.ktx} muxer: HDR ASTC and 3D block footprints are not supported by
+the muxer and @file{.astc} must be used for them instead. The KTX 1.0
+linear ASTC GL enums do not imply LDR either, so a linear @file{.ktx}
+texture may still hold HDR endpoints; such a texture is decoded with HDR
+precision by default.
+The @file{.ktx} muxer records its row order in a @code{KTXorientation} key.
+
+@subsection Pixel Format
+
+The encoder accepts the following pixel formats:
+@itemize
+@item @code{rgba} -- 8-bit packed RGBA (LDR).
+@item @code{rgb24} -- 8-bit packed RGB (LDR, opaque alpha synthesized).
+@item @code{rgbaf16} -- 16-bit floating-point RGBA (HDR).
+@item @code{rgbaf32} -- 32-bit floating-point RGBA (HDR).
+@item @code{gbrapf32} -- planar 32-bit floating-point GBR+Alpha (HDR).
+@end itemize
+
+swscale cannot convert @emph{to} the packed floating-point formats
+(@code{rgbaf16}, @code{rgbaf32}); to encode ordinary image formats as HDR,
+produce a planar floating-point source instead, for example with
+@code{-vf format=gbrapf32}. The packed formats are accepted when they are
+supplied directly, such as from a decoder or a custom filter graph.
+
+@subsection Options
+
+@table @option
+
+@item block_size @var{string}
+ASTC block size specified as @var{W}x@var{H}[@code{x}@var{D}].
+When the third dimension is omitted it defaults to 1 (2D block).
+Valid 2D: 4x4, 5x4, 5x5, 6x5, 6x6, 8x5, 8x6, 8x8, 10x5, 10x6,
+10x8, 10x10, 12x10, 12x12.  Valid 3D: 3x3x3, 4x3x3, 4x4x3, 4x4x4,
+5x4x4, 5x5x4, 5x5x5, 6x5x5, 6x6x5, 6x6x6.
+Default is @code{8x8}.
+
+@item quality @var{float}
+Compression quality from 0 (fastest) to 100 (slowest, exhaustive search).
+Default is @code{60}.
+
+@item profile @var{int}
+Color profile. Possible values:
+@table @samp
+@item ldr
+Linear LDR.
+@item ldr-srgb
+sRGB LDR (default).
+@item hdr-ldr-a
+HDR RGB channels with LDR alpha channel.
+@item hdr
+Full HDR.
+@end table
+
+When float/half input is detected with an LDR profile, the profile is
+automatically promoted to @code{hdr-ldr-a}. Conversely, selecting an HDR
+profile with 8-bit input is rejected.
+This option overrides @code{AVCodecContext.profile}. When it is not set, the
+profile is taken from @code{AVCodecContext.profile} (@code{AV_PROFILE_ASTC_*}),
+where @code{AV_PROFILE_UNKNOWN} selects @code{ldr-srgb} as before.
+
+@item perceptual @var{boolean}
+Use the perceptual (PSNR-weighted) error metric instead of peak-SNR.
+Default is @code{0}.
+
+@item alpha_weight @var{boolean}
+Enable per-texel alpha weighting. Default is @code{1}.
+
+@end table
+
 @section libx264, libx264rgb
 
 x264 H.264/MPEG-4 AVC encoder wrapper.
@@ -2936,6 +3258,39 @@ Variable bit rate.
 Constant bit rate (not allowed in MP4 container).
 @end table
 
+@item qpfile @var{filename}
+Read per-frame macroblock QP offsets from @var{filename} and pass them to
+x264 as quantizer offsets. x264 applies the offsets through adaptive
+quantization; the option is refused when x264 runs without adaptive
+quantization, that is with constant QP, or with @option{aq-mode} 0 or
+@option{aq-strength} 0 while @option{mbtree} is off; it is also refused
+with interlaced or fake-interlaced encoding.
+
+The file is plain text. Each record starts with a header line
+@samp{@var{frame} @var{type} @var{qp}}, where @var{frame} is the 0-based
+input frame number, strictly increasing from record to record.
+@var{type} is @samp{I}, @samp{P} or @samp{B} in either case, and
+@var{qp} is an integer from 0 to 63; both are checked but not used.
+Frame numbers go up to 4294967295, and a file holds at most 1048576 records.
+Zero or more lines of whitespace-separated integer offsets follow, one
+line per row of 16x16 macroblocks and one value per macroblock column; the
+grid must match the video size rounded up to 16 pixels. Offsets are clipped
+to the range -12 to 12. Lines holding only spaces or tabs and lines starting
+with @samp{#} are skipped; a line with a NUL byte is refused. A frame uses
+the last record whose number is not greater than its own; a record without
+offset lines ends the offsets.
+
+On a frame that also carries region-of-interest side data
+(@code{AV_FRAME_DATA_REGIONS_OF_INTEREST}, for example from the
+@code{addroi} filter), the offsets are added to the per-macroblock
+quantizer offsets that the encoder builds from that side data. A record
+without offset lines leaves those region offsets unchanged.
+
+This is not the format of the x264 command-line @option{--qpfile}
+option, which sets frame types and QPs; the type @samp{K} of that format
+is refused here. In two-pass encoding, give both passes the same file:
+x264 leaves the result undefined when the offsets differ between passes.
+
 @item x264opts @var{opts}
 @item x264-params @var{opts}
 Override the x264 configuration using a :-separated list of key=value
@@ -3039,6 +3394,10 @@ Quantizer curve compression factor
 @item forced-idr
 Normally, when forcing a I-frame type, the encoder can select any type
 of I-frame. This option forces it to choose an IDR-frame.
+
+@item x265-stats
+Specify the file name for 2-pass stats. This is set automatically when using
+the @option{-passlogfile} option.
 
 @item udu_sei @var{boolean}
 Import user data unregistered SEI if available into output. Default is 0 (off).
@@ -3385,8 +3744,22 @@ Constant bitrate mode with frame drops
 @end table
 
 @item pts_as_dts @var{boolean}
-Use PTS as DTS. This is a workaround since MediaCodec API doesn't provide
-decoding timestamp. It is enabled automatically if B frame is 0.
+Use PTS as DTS when @option{reorder_delay} is @samp{auto}. It is enabled
+automatically if B frame is 0.
+
+@item reorder_delay @var{integer}
+Reorder delay in frames used to generate DTS, since MediaCodec API doesn't
+provide decoding timestamp. A value below the real reorder depth makes DTS
+non-monotonic, a larger value lowers every DTS by the excess frames.
+
+@table @samp
+@item auto
+Use the number of B frames, or 0 when @option{pts_as_dts} is enabled. This is
+the default.
+@item skip
+For codecs that support reordering, leave DTS unset. For codecs without
+reordering, including AV1, DTS equals PTS regardless of this option.
+@end table
 
 @item operating_rate @var{integer}
 The desired operating rate that the codec will need to operate at, zero for
@@ -3413,11 +3786,96 @@ Maximum quantization parameter for B frame.
 
 @section MediaFoundation
 
-This provides wrappers to encoders (both audio and video) in the
-MediaFoundation framework. It can access both SW and HW encoders.
+The following wrappers for encoders in the MediaFoundation framework are
+available:
+
+@itemize
+@item h264_mf
+@item hevc_mf
+@item av1_mf
+@end itemize
+
+These support both software and hardware encoding.
+
 Video encoders can take input in either of nv12 or yuv420p form
 (some encoders support both, some support only either - in practice,
 nv12 is the safer choice, especially among HW encoders).
+
+Hardware-accelerated encoding requires D3D11, including hardware
+scaling capabilities through the scale_d3d11 filter.
+
+To list all available options for the MediaFoundation encoders, use:
+@command{ffmpeg -h encoder=<encoder>} e.g. @command{ffmpeg -h encoder=h264_mf}
+
+@subsection Options
+
+@table @option
+@item rate_control
+Select rate control mode. Available modes:
+
+@table @samp
+@item default
+Default mode
+@item cbr
+CBR mode
+@item pc_vbr
+Peak constrained VBR mode
+@item u_vbr
+Unconstrained VBR mode
+@item quality
+Quality mode
+@item ld_vbr
+Low delay VBR mode (requires Windows 8+)
+@item g_vbr
+Global VBR mode (requires Windows 8+)
+@item gld_vbr
+Global low delay VBR mode (requires Windows 8+)
+@end table
+
+@item scenario
+Select usage scenario. Available scenarios:
+
+@table @samp
+@item default
+Default scenario
+@item display_remoting
+Display remoting scenario
+@item video_conference
+Video conference scenario
+@item archive
+Archive scenario
+@item live_streaming
+Live streaming scenario
+@item camera_record
+Camera record scenario
+@item display_remoting_with_feature_map
+Display remoting with feature map scenario
+@end table
+
+@item quality
+Set encoding quality (0-100). -1 means default quality.
+
+@item hw_encoding
+Force hardware encoding (0-1). Default is 0 (disabled).
+
+@end table
+
+@subsection Examples
+
+Hardware encoding:
+@example
+ffmpeg -i input.mp4 -c:v h264_mf -hw_encoding 1 output.mp4
+@end example
+
+Hardware-accelerated decoding with hardware encoding:
+@example
+ffmpeg -hwaccel d3d11va -i input.mp4 -c:v h264_mf -hw_encoding 1 output.mp4
+@end example
+
+Hardware-accelerated decoding, HW scaling and encoding with quality setting:
+@example
+ffmpeg -hwaccel d3d11va -hwaccel_output_format d3d11 -i input.mp4 -vf scale_d3d11=1920:1080 -c:v hevc_mf -hw_encoding 1 -quality 80 output.mp4
+@end example
 
 @section Microsoft RLE
 
@@ -3464,6 +3922,11 @@ Select the mpeg2 level to encode:
 @item low
 @end table
 
+@item seq_end @var{boolean}
+Write a sequence end code after the last picture. Disabled by default.
+Cannot be combined with @option{flags +low_delay} or frame skipping
+(@option{skip_threshold} or @option{skip_factor}).
+
 @item seq_disp_ext @var{integer}
 Specifies if the encoder should write a sequence_display_extension to the
 output.
@@ -3487,6 +3950,748 @@ For maximum compatibility, use @samp{component}.
 @item a53cc @var{boolean}
 Import closed captions (which must be ATSC compatible format) into output.
 Default is 1 (on).
+@end table
+
+@section NVENC encoders
+
+The @code{h264_nvenc}, @code{hevc_nvenc} and @code{av1_nvenc} encoders use
+NVIDIA NVENC hardware to encode H.264, HEVC and AV1 video, respectively.
+Building them requires the @code{ffnvcodec} headers provided by
+@url{https://code.ffmpeg.org/FFmpeg/nv-codec-headers, nv-codec-headers}.
+They are autodetected by configure; they can also be enabled explicitly
+with @option{--enable-ffnvcodec} and @option{--enable-nvenc}.
+
+Available options and values depend on the SDK version exposed by the headers
+at build time. Feature checks in @file{libavcodec/nvenc.h} distinguish SDK
+versions 12.0, 12.1, 12.2, 13.0 and 13.1. Runtime support also depends on the
+GPU and driver. Use @command{ffmpeg -h encoder=hevc_nvenc}, or substitute
+@code{h264_nvenc} or @code{av1_nvenc}, to list the options, devices and pixel
+formats available in a particular build.
+
+@subsection Hardware input and devices
+
+These encoders accept system-memory frames and CUDA hardware frames
+(@code{AV_PIX_FMT_CUDA}). Builds using SDK 13.1 or newer also accept CUDA array
+frames (@code{AV_PIX_FMT_CUARRAY}). Builds with @code{d3d11va} support accept
+D3D11 hardware frames (@code{AV_PIX_FMT_D3D11}). The input pixel format and
+encoding features must be supported by the selected GPU.
+
+For CUDA decoding followed by encoding, use the input options
+@option{-hwaccel cuda -hwaccel_output_format cuda} to keep decoded frames on
+the device. A hardware device can also be created with @option{-init_hw_device}
+and supplied to the encoder, directly or through its hardware frames context.
+For system-memory input without a supplied hardware device, the encoder
+option @option{gpu} selects the device. See its entry under
+@ref{nvenc_other_options,,Other common options} below.
+
+@subsection Generic options
+
+Several generic encoding options are mapped to NVENC settings. The bitrate
+options @option{b}, @option{maxrate} and @option{bufsize} set the average
+bitrate, the maximum bitrate and the VBV buffer size; the NVENC default for
+@option{b} is @samp{2M}. @option{g} sets the GOP length, with 0 requesting
+intra-only encoding. @option{bf} sets the number of B-frames between
+non-B-frames. @option{refs} sets the number of reference frames in each
+reference list. @option{g} and @option{bf} default to @code{-1} and
+@option{refs} defaults to 0; these defaults leave the values of the preset
+unchanged.
+
+The generic @option{qmin} and @option{qmax} options are honoured in VBR mode
+with a warning; API users should set the encoder options of the same names
+listed below instead.
+
+Only applications calling the libavcodec API can change
+@code{AVCodecContext.bit_rate}, @code{AVCodecContext.rc_max_rate} and
+@code{AVCodecContext.rc_buffer_size} during encoding. The encoder checks
+these fields before encoding each frame. When dynamic bitrate changes are
+supported and rate control is not @samp{constqp}, changed positive values
+trigger reconfiguration, reset the encoder and force an IDR.
+A change to the display aspect ratio also triggers reconfiguration.
+
+@subsection Common options
+
+The following option names are shared by all three encoders. Differences in
+values and build requirements are noted below. Boolean options accept 0
+(disabled) and 1 (enabled), unless otherwise stated.
+
+@subsubsection Presets and tuning
+
+@table @option
+@item preset @var{integer}
+Select the encoding preset using a named value from the table (recommended)
+or its integer. The range is @code{0} to @code{9}; the default is
+@samp{p4} (6).
+
+@table @samp
+@item slow
+Deprecated alias for high quality with two passes (0).
+@item medium
+Deprecated alias for high quality with one pass (1).
+@item fast
+Deprecated alias for high performance with one pass (2).
+@item p1
+Fastest, lowest quality (3).
+@item p2
+Faster, lower quality (4).
+@item p3
+Fast, low quality (5).
+@item p4
+Medium (6); the default.
+@item p5
+Slow, good quality (7).
+@item p6
+Slower, better quality (8).
+@item p7
+Slowest, best quality (9).
+@end table
+
+Use @samp{p1} through @samp{p7} with @option{tune} and @option{multipass}
+instead of the deprecated aliases.
+
+@item tune @var{integer}
+Select encoding tuning using a named value from the table (recommended)
+or its integer. The default is @samp{hq} (1).
+
+H.264 accepts @code{1} to @code{4}; HEVC and AV1 also expose @samp{uhq} when
+built with the required SDK.
+
+@table @samp
+@item hq
+High quality (1).
+@item ll
+Low latency (2).
+@item ull
+Ultra low latency (3).
+@item lossless
+Lossless (4).
+@item uhq
+Ultra high quality (5).
+
+HEVC requires SDK 12.2 or newer; AV1 requires SDK 13.0 or newer. Not available
+for H.264.
+@end table
+@end table
+
+@subsubsection Rate control
+
+@table @option
+@item rc @var{integer}
+Override preset rate control using a named value from the table
+(recommended) or its integer. The range is @code{-1} to @code{INT_MAX};
+the default is @code{-1} (no explicit override).
+
+@table @samp
+@item constqp
+Constant QP (0).
+@item vbr
+Variable bitrate (1).
+@item cbr
+Constant bitrate (2).
+@end table
+
+@item multipass @var{integer}
+Select multipass encoding using a named value from the table (recommended)
+or its integer. The range is @code{0} to @code{2}; the default is
+@samp{disabled} (0).
+
+@table @samp
+@item disabled
+Single pass (0).
+@item qres
+Two passes, with the first pass at quarter resolution (1).
+@item fullres
+Two passes, with the first pass at full resolution (2).
+@end table
+
+@item cq @var{float}
+Set the target quality for constant quality mode in VBR rate control.
+The default is 0 (automatic).
+
+The range is @code{0} to @code{51} for H.264 and HEVC, or @code{0} to
+@code{63} for AV1.
+
+@item qp @var{integer}
+Set the constant quantization parameter. The default is @code{-1} (unset).
+
+The range is @code{-1} to @code{51} for H.264 and HEVC, or @code{-1} to
+@code{255} for AV1.
+
+@item init_qpP @var{integer}
+@itemx init_qpB @var{integer}
+@itemx init_qpI @var{integer}
+Set the initial QP for P-, B- and I-frames, respectively. Each defaults to
+@code{-1} (unset).
+
+The range is @code{-1} to @code{51} for H.264 and HEVC, or @code{-1} to
+@code{255} for AV1.
+
+@item qmin @var{integer}
+@itemx qmax @var{integer}
+Set the minimum and maximum QP used for rate control. Each defaults to
+@code{-1} (unset).
+
+The range is @code{-1} to @code{51} for H.264 and HEVC, or @code{-1} to
+@code{255} for AV1.
+
+@item qp_cb_offset @var{integer}
+@itemx qp_cr_offset @var{integer}
+Set the chroma QP offsets for the Cb and Cr channels, respectively. Each
+accepts @code{-12} to @code{12} and defaults to 0.
+
+@item strict_gop @var{boolean}
+Minimize GOP-to-GOP rate fluctuations. The default is 0.
+
+@item ldkfs @var{integer}
+Set the low-delay keyframe scale, which specifies the scene-change frame
+size increase allowed with a single-frame VBV buffer and CBR. The range is
+@code{0} to @code{255} and the default is 0.
+
+@item cbr_padding @var{boolean}
+Pad the bitstream to prevent the bitrate falling below the target in CBR
+mode. The default is 0.
+@end table
+
+@subsubsection Lookahead, adaptive quantization and B-frames
+
+@table @option
+@item rc-lookahead @var{integer}
+Set the number of frames to look ahead for rate control. The range is @code{0}
+to @code{INT_MAX} and the default is 0.
+
+@item lookahead_level @var{integer}
+Set the lookahead level using a named value from the table (recommended)
+or its integer. Higher levels may improve quality at the expense of
+performance. Requires SDK 12.2 or newer. The range is @code{-1} to
+@code{15}; the default is @code{-1} (no override).
+
+@table @samp
+@item 0
+@itemx 1
+@itemx 2
+@itemx 3
+Select the corresponding lookahead level.
+@item auto
+Automatic selection (15).
+@end table
+
+@item no-scenecut @var{boolean}
+Disable adaptive I-frame insertion at scene cuts when lookahead is enabled.
+The default is 0.
+
+@item b_adapt @var{boolean}
+Enable adaptive B-frame decisions when lookahead is enabled. The default is 1.
+
+@item spatial-aq @var{boolean}
+Enable spatial adaptive quantization. The default is 0.
+
+@item temporal-aq @var{boolean}
+Enable temporal adaptive quantization. The default is 0.
+
+@item aq-strength @var{integer}
+Set spatial adaptive quantization strength when @option{spatial-aq} is
+enabled, from @code{1} (low) to @code{15} (aggressive). The default is 8.
+
+@item b_ref_mode @var{integer}
+Select the use of B-frames as references using a named value from the table
+(recommended) or its integer. The default is @code{-1} (no override).
+
+H.264 and HEVC accept @code{-1} to @code{2}. AV1 accepts @code{-1} to
+@code{4} with SDK 13.1 or newer, or @code{-1} to @code{2} with older headers.
+
+@table @samp
+@item disabled
+Do not use B-frames as references (0).
+@item each
+Use each B-frame as a reference (1).
+@item middle
+For H.264 and HEVC, use only half the B-frames as references (2).
+
+For AV1, use every other B-frame as an Altref2 reference (2), except the last
+in the Altref interval.
+@item hierarchical
+Use B-frames as references hierarchically (4).
+
+AV1 only; requires SDK 13.1 or newer.
+@end table
+
+@item weighted_pred @var{integer}
+Enable weighted prediction with 1, or disable it with 0 (the default).
+
+This is a boolean option for AV1.
+
+@item tf_level @var{integer}
+Set temporal filtering strength. The range is @code{-1} to @code{INT_MAX}; the
+default is @code{-1} (no override).
+
+Requires SDK 12.2 or newer for HEVC, or SDK 13.0 or newer for H.264 and AV1.
+
+@table @samp
+@item 0
+@itemx 4
+Select the corresponding temporal filtering strength.
+@end table
+@end table
+
+@subsubsection SEI and side data
+
+@table @option
+@item extra_sei @var{boolean}
+Pass extra frame side data. The default is 1.
+
+H.264 and HEVC use SEI payloads; AV1 uses metadata OBUs. This gates the
+payload array used for @option{a53cc}, HEVC and AV1 @option{s12m_tc}, and
+H.264 and HEVC @option{udu_sei}.
+
+@item a53cc @var{boolean}
+Use @code{AV_FRAME_DATA_A53_CC} side data for A53 closed captions when
+available. Requires @option{extra_sei}. The default is 1.
+
+H.264 and HEVC carry it in ITU-T T.35 registered user-data SEI;
+AV1 uses an ITU-T T.35 metadata OBU.
+
+@item s12m_tc @var{boolean}
+Use @code{AV_FRAME_DATA_S12M_TIMECODE} side data when available.
+The default is 1.
+
+H.264 uses picture timing and requires SDK 12.2 or newer; HEVC uses timecode
+SEI; AV1 uses timecode metadata OBUs. The HEVC and AV1 paths require
+@option{extra_sei}; the H.264 path is independent of it.
+@end table
+
+With SDK 13.0 or newer, HEVC and AV1 also support mastering-display and
+content-light-level metadata. The corresponding
+@code{AV_FRAME_DATA_MASTERING_DISPLAY_METADATA} and
+@code{AV_FRAME_DATA_CONTENT_LIGHT_LEVEL} entries in
+@code{AVCodecContext.decoded_side_data} enable output at initialization.
+Frame side data supplies per-frame values, falling back to those stream
+values when absent. This path is independent of @option{extra_sei}.
+
+@anchor{nvenc_other_options}
+@subsubsection Other common options
+
+@table @option
+@item level @var{integer}
+Set the encoding level restriction using a named value (recommended) or
+its integer. The tables below list the values, numeric ranges and default
+integers for each codec. The default is @samp{auto} (0 for H.264 and HEVC,
+24 for AV1).
+
+@item gpu @var{integer}
+Select the NVENC-capable GPU for system-memory input without a supplied
+hardware device using a named value from the table (recommended) or its
+integer. Device indices start at 0. The range is @code{-2} to
+@code{INT_MAX} and the default is @samp{any} (-1).
+
+@table @samp
+@item list
+List the available devices (-2).
+@item any
+Use the first available device (-1).
+@end table
+
+@item surfaces @var{integer}
+Set the number of concurrent surfaces, from @code{0} to @code{64}. The default
+is 0 (automatic).
+
+@item delay @var{integer}
+Delay frame output by the specified number of frames, from @code{0} to
+@code{INT_MAX}. The default is @code{INT_MAX}; the actual delay is limited
+by the number of surfaces.
+
+@item rgb_mode @var{integer}
+Select how packed RGB input is handled using a named value from the table
+(recommended) or its integer. The range is @code{0} to @code{INT_MAX};
+the default is @samp{yuv420} (1).
+
+@table @samp
+@item disabled
+Reject packed RGB input (0).
+@item yuv420
+Convert to YUV 4:2:0 (1).
+@item yuv444
+Convert to YUV 4:4:4 (2).
+@end table
+
+@item highbitdepth @var{boolean}
+Enable 10-bit encoding for 8-bit input. The default is 0.
+
+For H.264 this requires SDK 13.0 or newer.
+
+@item forced-idr @var{boolean}
+When forcing keyframes, force IDR frames. The range is @code{-1} to @code{1} and
+the default is 0. A value of @code{-1} leaves the picture-type decision to
+the encoder.
+
+@item zerolatency @var{boolean}
+Request zero-latency operation with no reordering delay. The default is 0.
+
+@item nonref_p @var{boolean}
+Enable automatic insertion of non-reference P-frames. The default is 0.
+
+@item dpb_size @var{integer}
+Set the decoded picture buffer size, from @code{0} to @code{INT_MAX}. The
+default is 0 (automatic).
+
+@item intra-refresh @var{boolean}
+Use periodic intra refresh instead of IDR frames. The default is 0.
+@end table
+
+@subsection H.264 and HEVC options
+
+The following options are available for @code{h264_nvenc} and
+@code{hevc_nvenc} only.
+
+@table @option
+@item aud @var{boolean}
+Use access unit delimiters. The default is 0.
+
+@item bluray-compat @var{boolean}
+Enable Blu-ray compatibility workarounds. The default is 0.
+
+@item udu_sei @var{boolean}
+Pass @code{AV_FRAME_DATA_SEI_UNREGISTERED} frame side data as unregistered
+user-data SEI. Requires @option{extra_sei}. The default is 0.
+
+@item single-slice-intra-refresh @var{boolean}
+Use single-slice intra refresh. This also enables @option{intra-refresh}.
+The default is 0.
+
+@item max_slice_size @var{integer}
+Set the maximum encoded slice size in bytes, from @code{0} to @code{INT_MAX}.
+The default is 0 (no override).
+
+@item constrained-encoding @var{boolean}
+Enable constrained-frame encoding, making each slice in a constrained
+picture independent of the other slices. The default is 0.
+
+@item reorder_delay @var{integer}
+Set the reorder delay in frames used to generate DTS, since NVENC does not
+report decoding timestamps. This only affects the generated timestamps; the
+number of B-frames is set by @option{bf}. A value below the real reorder
+depth makes DTS non-monotonic, and a larger value lowers every DTS by the
+excess frames. The range is from @code{-2} to @code{16}. The default is
+@samp{auto}.
+
+@table @samp
+@item auto
+Use the number of B-frames between two non-B-frames that the encoder is
+configured with, which comes from @option{bf} or else from the preset. The
+value is doubled when encoding MV-HEVC and limited to @code{16}.
+@item skip
+Leave DTS unset.
+@end table
+@end table
+
+@subsection HEVC and AV1 options
+
+The following option is available for @code{hevc_nvenc} and
+@code{av1_nvenc} only.
+
+@table @option
+@item split_encode_mode @var{integer}
+Set split-frame encoding mode using a named value from the table
+(recommended) or its integer. Requires SDK 12.1 or newer. The range is
+@code{0} to @code{15} and the default is @samp{auto} (0).
+
+@table @samp
+@item auto
+Enable or disable it according to the preset and tuning (0).
+@item forced
+Enable it with the number of horizontal strips selected by the driver (1).
+@item 2
+Force two horizontal strips when more than one NVENC engine is available (2).
+@item 3
+Force three horizontal strips when more than two NVENC engines are
+available (3).
+@item 4
+Force four horizontal strips when more than three NVENC engines are
+available (4). Requires SDK 13.0 or newer.
+@item disabled
+Disable split encoding (15).
+@end table
+@end table
+
+@subsection H.264 options
+
+@table @option
+@item profile @var{integer}
+Set the H.264 profile using a named value from the table (recommended)
+or its integer. The default is @samp{high} (2).
+
+@table @samp
+@item baseline
+baseline profile (0).
+@item main
+main profile (1).
+@item high
+high profile (2).
+@item high10
+high10 profile (3).
+@item high422
+high422 profile (4).
+@item high444p
+high444p profile (5).
+@end table
+
+The @samp{high10} and @samp{high422} values require SDK 13.0 or newer.
+With headers older than SDK 13.0, @samp{high444p} has integer value 3
+instead of 5.
+
+@item level @var{integer}
+Set the H.264 level restriction using a named value from the table
+(recommended) or its integer. The range is @code{0} to @code{62}; the
+default is @samp{auto} (0).
+
+@table @samp
+@item auto
+Automatic selection (0).
+@item 1b
+Level 1b (9).
+@item 1.0b
+Level 1.0b (9).
+@item 1
+Level 1 (10).
+@item 1.0
+Level 1.0 (10).
+@item 1.1
+Level 1.1 (11).
+@item 1.2
+Level 1.2 (12).
+@item 1.3
+Level 1.3 (13).
+@item 2
+Level 2 (20).
+@item 2.0
+Level 2.0 (20).
+@item 2.1
+Level 2.1 (21).
+@item 2.2
+Level 2.2 (22).
+@item 3
+Level 3 (30).
+@item 3.0
+Level 3.0 (30).
+@item 3.1
+Level 3.1 (31).
+@item 3.2
+Level 3.2 (32).
+@item 4
+Level 4 (40).
+@item 4.0
+Level 4.0 (40).
+@item 4.1
+Level 4.1 (41).
+@item 4.2
+Level 4.2 (42).
+@item 5
+Level 5 (50).
+@item 5.0
+Level 5.0 (50).
+@item 5.1
+Level 5.1 (51).
+@item 5.2
+Level 5.2 (52).
+@item 6.0
+Level 6.0 (60).
+@item 6.1
+Level 6.1 (61).
+@item 6.2
+Level 6.2 (62).
+@end table
+
+@item coder @var{integer}
+Set the entropy coder using a named value from the table (recommended)
+or its integer. The range is @code{-1} to @code{2}; the default is
+@samp{default} (-1).
+
+@table @samp
+@item default
+Leave the preset entropy coding mode unchanged (-1).
+@item auto
+Automatic selection (0).
+@item cabac
+@itemx ac
+CABAC (1).
+@item cavlc
+@itemx vlc
+CAVLC (2).
+@end table
+@end table
+
+@subsection HEVC options
+
+@table @option
+@item profile @var{integer}
+Set the HEVC profile using a named value from the table (recommended)
+or its integer. The default is @samp{main} (0).
+
+@table @samp
+@item main
+main profile (0).
+@item main10
+main10 profile (1).
+@item rext
+rext profile (2).
+@item mv
+mv profile (3).
+@end table
+
+The @samp{mv} value requires SDK 13.0 or newer.
+
+@item level @var{integer}
+Set the HEVC level restriction using a named value from the table
+(recommended) or its integer. The range is @code{0} to @code{186}; the
+default is @samp{auto} (0).
+
+@table @samp
+@item auto
+Automatic selection (0).
+@item 1
+Level 1 (30).
+@item 1.0
+Level 1.0 (30).
+@item 2
+Level 2 (60).
+@item 2.0
+Level 2.0 (60).
+@item 2.1
+Level 2.1 (63).
+@item 3
+Level 3 (90).
+@item 3.0
+Level 3.0 (90).
+@item 3.1
+Level 3.1 (93).
+@item 4
+Level 4 (120).
+@item 4.0
+Level 4.0 (120).
+@item 4.1
+Level 4.1 (123).
+@item 5
+Level 5 (150).
+@item 5.0
+Level 5.0 (150).
+@item 5.1
+Level 5.1 (153).
+@item 5.2
+Level 5.2 (156).
+@item 6
+Level 6 (180).
+@item 6.0
+Level 6.0 (180).
+@item 6.1
+Level 6.1 (183).
+@item 6.2
+Level 6.2 (186).
+@end table
+
+@item tier @var{integer}
+Set the HEVC encoding tier using a named value from the table (recommended)
+or its integer. The range is @code{0} to @code{1}; the default is
+@samp{main} (0).
+
+@table @samp
+@item main
+Main tier (0).
+@item high
+High tier (1).
+@end table
+
+@item unidir_b @var{boolean}
+Enable unidirectional B-frames. Requires SDK 12.2 or newer. The default is 0.
+@end table
+
+@subsection AV1 options
+
+@table @option
+@item level @var{integer}
+Set the AV1 level restriction using a named value from the table
+(recommended) or its integer. The range is @code{0} to @code{24}; the
+default is @samp{auto} (24).
+
+@table @samp
+@item 2
+Level 2 (0).
+@item 2.0
+Level 2.0 (0).
+@item 2.1
+Level 2.1 (1).
+@item 2.2
+Level 2.2 (2).
+@item 2.3
+Level 2.3 (3).
+@item 3
+Level 3 (4).
+@item 3.0
+Level 3.0 (4).
+@item 3.1
+Level 3.1 (5).
+@item 3.2
+Level 3.2 (6).
+@item 3.3
+Level 3.3 (7).
+@item 4
+Level 4 (8).
+@item 4.0
+Level 4.0 (8).
+@item 4.1
+Level 4.1 (9).
+@item 4.2
+Level 4.2 (10).
+@item 4.3
+Level 4.3 (11).
+@item 5
+Level 5 (12).
+@item 5.0
+Level 5.0 (12).
+@item 5.1
+Level 5.1 (13).
+@item 5.2
+Level 5.2 (14).
+@item 5.3
+Level 5.3 (15).
+@item 6
+Level 6 (16).
+@item 6.0
+Level 6.0 (16).
+@item 6.1
+Level 6.1 (17).
+@item 6.2
+Level 6.2 (18).
+@item 6.3
+Level 6.3 (19).
+@item 7
+Level 7 (20).
+@item 7.0
+Level 7.0 (20).
+@item 7.1
+Level 7.1 (21).
+@item 7.2
+Level 7.2 (22).
+@item 7.3
+Level 7.3 (23).
+@item auto
+Automatic selection (24).
+@end table
+
+@item tier @var{integer}
+Set the AV1 encoding tier, from @code{0} to @code{1}. The default is 0.
+
+@table @samp
+@item 0
+Tier 0.
+@item 1
+Tier 1.
+@end table
+
+@item tile-rows @var{integer}
+@itemx tile-columns @var{integer}
+Set the number of tile rows and columns, respectively. Each accepts
+@code{-1} to @code{64} and defaults to @code{-1} (no override).
+
+@item timing-info @var{boolean}
+Include timing information in sequence and frame headers. The default is 0.
 @end table
 
 @section png
@@ -3703,7 +4908,7 @@ For encoders set this flag to ON to reduce power consumption and GPU usage.
 @end table
 
 @subsection Runtime Options
-Following options can be used durning qsv encoding.
+Following options can be used during qsv encoding.
 
 @table @option
 @item @var{global_quality}
@@ -3813,7 +5018,7 @@ improves subjective visual quality. Enabling this flag may have negative impact
 on performance and objective visual quality metric.
 
 @item @var{low_delay_brc}
-Setting this flag turns on or off LowDelayBRC feautre in qsv plugin, which provides
+Setting this flag turns on or off LowDelayBRC feature in qsv plugin, which provides
 more accurate bitrate control to minimize the variance of bitstream size frame
 by frame. Value: -1-default 0-off 1-on
 
@@ -4012,7 +5217,7 @@ improves subjective visual quality. Enabling this flag may have negative impact
 on performance and objective visual quality metric.
 
 @item @var{low_delay_brc}
-Setting this flag turns on or off LowDelayBRC feautre in qsv plugin, which provides
+Setting this flag turns on or off LowDelayBRC feature in qsv plugin, which provides
 more accurate bitrate control to minimize the variance of bitstream size frame
 by frame. Value: -1-default 0-off 1-on
 
@@ -4246,7 +5451,7 @@ Extended bitrate control.
 Depth of look ahead in number frames, available when extbrc option is enabled.
 
 @item @var{low_delay_brc}
-Setting this flag turns on or off LowDelayBRC feautre in qsv plugin, which provides
+Setting this flag turns on or off LowDelayBRC feature in qsv plugin, which provides
 more accurate bitrate control to minimize the variance of bitstream size frame
 by frame. Value: -1-default 0-off 1-on
 
@@ -4602,6 +5807,25 @@ Reduces detail but attempts to preserve color at extremely low bitrates.
 @chapter Subtitles Encoders
 @c man begin SUBTITLES ENCODERS
 
+@section dvbsub
+
+This codec encodes the bitmap subtitle format that is used in DVB
+broadcasts and recordings. The bitmaps are typically embedded in a
+container such as MPEG-TS as a separate stream.
+
+@subsection Options
+
+@table @option
+@item min_bpp @var{integer (2, 4, or 8)}
+Set a minimum bits-per-pixel value for the subtitle color lookup tables.
+
+DVB supports 2, 4, and 8 bits-per-pixel color lookup tables.  This
+option enables forcing a particular bits-per-pixel value regardless of
+the number of colors.  Since not all players support or properly
+support 2 bits-per-pixel, this value defaults to 4.
+
+@end table
+
 @section dvdsub
 
 This codec encodes the bitmap subtitle format that is used in DVDs.
@@ -4627,6 +5851,20 @@ a fully transparent row if needed.  The overhead is low, typically
 one byte per subtitle on average.
 
 By default, this work-around is disabled.
+@end table
+
+@section lrc
+
+This codec encodes the LRC lyrics format.
+
+@subsection Options
+
+@table @option
+@item precision
+Specify the precision of the fractional part of the timestamp. Time base is
+determined based on this value.
+
+Defaults to 2 for centiseconds.
 @end table
 
 @c man end SUBTITLES ENCODERS

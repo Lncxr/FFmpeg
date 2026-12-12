@@ -22,6 +22,7 @@
 #include "config_components.h"
 
 #include "libavutil/channel_layout.h"
+#include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
 #include "avformat.h"
 #include "avio_internal.h"
@@ -113,7 +114,7 @@ static int mpegps_probe(const AVProbeData *p)
                           : AVPROBE_SCORE_EXTENSION / 2; // 1 more than .mpg
     if ((!!vid ^ !!audio) && (audio > 4 || vid > 1) && !sys &&
         !pspack && p->buf_size > 2048 && vid + audio > invalid) /* PES stream */
-        return (audio > 12 || vid > 6 + 2 * invalid) ? AVPROBE_SCORE_EXTENSION + 2
+        return (audio > 12 || vid > 6 + 2 * invalid) ? AVPROBE_SCORE_EXTENSION + 1
                                                      : AVPROBE_SCORE_EXTENSION / 2;
 
     // 02-Penguin.flac has sys:0 priv1:0 pspack:0 vid:0 audio:1
@@ -129,6 +130,7 @@ typedef struct MpegDemuxContext {
     int dvd;
     int imkh_cctv;
     int raw_ac3;
+    int64_t ads_header_pos;
 } MpegDemuxContext;
 
 static int mpegps_read_header(AVFormatContext *s)
@@ -138,6 +140,7 @@ static int mpegps_read_header(AVFormatContext *s)
     int64_t last_pos = avio_tell(s->pb);
 
     m->header_state = 0xff;
+    m->ads_header_pos = -1;
     s->ctx_flags   |= AVFMTCTX_NOHEADER;
 
     avio_get_str(s->pb, 6, buffer, sizeof(buffer));
@@ -480,14 +483,15 @@ redo:
     return len;
 }
 
-static int mpegps_read_packet(AVFormatContext *s,
-                              AVPacket *pkt)
+static int mpegps_read_packet(AVFormatContext *s, AVPacket *pkt)
 {
     MpegDemuxContext *m = s->priv_data;
     AVStream *st;
     FFStream *sti;
     int len, startcode, i, es_type, ret;
     int pcm_dvd = 0;
+    int pcm_dvda = 0;
+    int ads_rate = 0, ads_channels = 0, ads_block_align = 0;
     int request_probe= 0;
     enum AVCodecID codec_id = AV_CODEC_ID_NONE;
     enum AVMediaType type;
@@ -503,19 +507,33 @@ redo:
             goto skip;
 
         if (!m->raw_ac3) {
-            /* audio: skip header */
-            avio_skip(s->pb, 3);
-            len -= 3;
-            if (startcode >= 0xb0 && startcode <= 0xbf) {
-                /* MLP/TrueHD audio has a 4-byte header */
-                avio_r8(s->pb);
-                len--;
-            } else if (startcode >= 0xa0 && startcode <= 0xaf) {
-                ret = ffio_ensure_seekback(s->pb, 3);
+            if (startcode >= 0xa0 && startcode <= 0xaf) {
+                uint8_t header[6];
+
+                /* Classify the LPCM/MLP substream here; its header is
+                 * skipped at "found" below, once the stream codec is known. */
+                if (len < 6)
+                    goto skip;
+                ret = ffio_ensure_seekback(s->pb, 6);
                 if (ret < 0)
                     return ret;
-                pcm_dvd = (avio_rb24(s->pb) & 0xFF) == 0x80;
-                avio_skip(s->pb, -3);
+                if (avio_read(s->pb, header, 6) != 6)
+                    return AVERROR_INVALIDDATA;
+                avio_seek(s->pb, -6, SEEK_CUR);
+                /* DVD-Video LPCM has the dynamic range control byte here, while
+                 * DVD-Audio LPCM and MLP do not. Only substream 0xa0 carries
+                 * LPCM in DVD-Audio AOBs, MLP uses substream 0xa1. */
+                pcm_dvd = header[5] == 0x80;
+                pcm_dvda = startcode == 0xa0 && !pcm_dvd;
+            } else {
+                /* audio: skip header */
+                avio_skip(s->pb, 3);
+                len -= 3;
+                if (startcode >= 0xb0 && startcode <= 0xbf) {
+                    /* MLP/TrueHD audio has a 4-byte header */
+                    avio_r8(s->pb);
+                    len--;
+                }
             }
         }
     }
@@ -602,7 +620,9 @@ redo:
         codec_id = AV_CODEC_ID_DTS;
     } else if (startcode >= 0xa0 && startcode <= 0xaf) {
         type     = AVMEDIA_TYPE_AUDIO;
-        if (!pcm_dvd) {
+        if (pcm_dvda) {
+            codec_id = AV_CODEC_ID_PCM_DVDA;
+        } else if (!pcm_dvd) {
             codec_id = AV_CODEC_ID_MLP;
         } else {
             codec_id = AV_CODEC_ID_PCM_DVD;
@@ -623,21 +643,41 @@ redo:
     } else if (startcode == 0x69 || startcode == 0x49) {
         type     = AVMEDIA_TYPE_SUBTITLE;
         codec_id = AV_CODEC_ID_IVTV_VBI;
-    }  else if (startcode ==
-             0xff) { /* Sony ADS-PCM (.ads, .ss2) Container Candidate */
-    unsigned char buf[0x40];
-    ret = ffio_read_size(s->pb, buf, 0x40);
+    } else if (startcode == 0xff) {
+        unsigned char buf[3 + 0x28];
+        uint32_t ads_codec, rate, channels, interleave;
+        if (len < sizeof(buf))
+            goto skip;
+        ret = ffio_ensure_seekback(s->pb, sizeof(buf));
+        if (ret < 0)
+            return ret;
+        ret = ffio_read_size(s->pb, buf, sizeof(buf));
+        if (ret < 0)
+            return ret;
+        avio_skip(s->pb, -ret);
 
-    if (ret < 0)
-      return ret;
-    avio_seek(s->pb, -ret, SEEK_CUR);
-
-    if ((buf[0] & 0xFE) != 0xA0 || memcmp(buf + 3, "SShd", 4) ||
-        memcmp(buf + 0x23, "SSbd", 4))
-      goto skip;
-    type = AVMEDIA_TYPE_AUDIO;
-    codec_id = AV_CODEC_ID_ADS;
-  } else {
+        if ((buf[0] & 0xFE) != 0xA0 || memcmp(buf + 3, "SShd", 4) ||
+            memcmp(buf + 0x23, "SSbd", 4))
+            goto skip;
+        ads_codec = AV_RL32(buf + 3 + 0x08);
+        if (ads_codec != 1 && ads_codec != 0x10) {
+            av_log(s, AV_LOG_ERROR, "Unsupported ADS codec %#x\n", ads_codec);
+            return AVERROR_PATCHWELCOME;
+        }
+        rate = AV_RL32(buf + 3 + 0x0c);
+        channels = AV_RL32(buf + 3 + 0x10);
+        interleave = AV_RL32(buf + 3 + 0x14);
+        if (!rate || rate > INT_MAX || !channels || channels > 8 ||
+            !interleave || interleave % (ads_codec == 1 ? 2 : 16) ||
+            interleave > (INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) / channels ||
+            (ads_codec == 0x10 && (int64_t)interleave / 16 * 28 > INT_MAX))
+            return AVERROR_INVALIDDATA;
+        ads_rate = rate;
+        ads_channels = channels;
+        ads_block_align = interleave * channels;
+        type = AVMEDIA_TYPE_AUDIO;
+        codec_id = ads_codec == 1 ? AV_CODEC_ID_PCM_S16LE_PLANAR : AV_CODEC_ID_ADPCM_PSX;
+    } else {
 skip:
         /* skip packet */
         avio_skip(s->pb, len);
@@ -651,6 +691,12 @@ skip:
     st->id                = startcode;
     st->codecpar->codec_type = type;
     st->codecpar->codec_id   = codec_id;
+    if (ads_rate) {
+        st->codecpar->sample_rate = ads_rate;
+        av_channel_layout_default(&st->codecpar->ch_layout, ads_channels);
+        st->codecpar->block_align = ads_block_align;
+        m->ads_header_pos = dummy_pos;
+    }
     if (   st->codecpar->codec_id == AV_CODEC_ID_PCM_MULAW
         || st->codecpar->codec_id == AV_CODEC_ID_PCM_ALAW) {
         st->codecpar->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO;
@@ -662,20 +708,35 @@ skip:
 found:
     if (st->discard >= AVDISCARD_ALL)
         goto skip;
-    if (st->codecpar->codec_id == AV_CODEC_ID_ADS) {
-        /* *Must* skip per-packet substream headers (0xA0-0xA7 for PCM audio) */
-        if (len < 3)
+    if (startcode == 0xff &&
+        (st->codecpar->codec_id == AV_CODEC_ID_ADPCM_PSX ||
+         st->codecpar->codec_id == AV_CODEC_ID_PCM_S16LE_PLANAR)) {
+        int header_size = dummy_pos == m->ads_header_pos ? 0x28 : 0;
+        if (len < 3 + header_size)
             goto skip;
-        avio_skip(s->pb, 3);
-        len -= 3;
+        avio_skip(s->pb, 3 + header_size);
+        len -= 3 + header_size;
     }
-    if (startcode >= 0xa0 && startcode <= 0xaf) {
-      if (st->codecpar->codec_id == AV_CODEC_ID_MLP) {
-            if (len < 6)
-                goto skip;
-            avio_skip(s->pb, 6);
-            len -=6;
-      }
+    if (startcode >= 0xa0 && startcode <= 0xaf && !m->raw_ac3) {
+        int header_len = 0;
+        /* Skip the substream headers of codecs whose decoders do not expect
+         * them. AV_CODEC_ID_PCM_DVDA parses the header from the packet. */
+        if (st->codecpar->codec_id == AV_CODEC_ID_MLP) {
+            /* 3-byte substream header + 6-byte MLP header */
+            header_len = 9;
+        } else if (st->codecpar->codec_id == AV_CODEC_ID_PCM_DVD) {
+            header_len = 3;
+        }
+        if (len <= header_len)
+            goto skip;
+        avio_skip(s->pb, header_len);
+        len -= header_len;
+    } else if (startcode >= 0xa0 && startcode <= 0xaf &&
+               st->codecpar->codec_id == AV_CODEC_ID_MLP) {
+        if (len < 6)
+            goto skip;
+        avio_skip(s->pb, 6);
+        len -= 6;
     }
     ret = av_get_packet(s->pb, pkt, len);
 
@@ -684,7 +745,7 @@ found:
     pkt->pos          = dummy_pos;
     pkt->stream_index = st->index;
 
-    if (s->debug & FF_FDEBUG_TS)
+    if (s->debug & AV_FDEBUG_TS)
         av_log(s, AV_LOG_DEBUG, "%d: pts=%0.3f dts=%0.3f size=%d\n",
             pkt->stream_index, pkt->pts / 90000.0, pkt->dts / 90000.0,
             pkt->size);
@@ -705,7 +766,7 @@ static int64_t mpegps_read_dts(AVFormatContext *s, int stream_index,
     for (;;) {
         len = mpegps_read_pes_header(s, &pos, &startcode, &pts, &dts);
         if (len < 0) {
-            if (s->debug & FF_FDEBUG_TS)
+            if (s->debug & AV_FDEBUG_TS)
                 av_log(s, AV_LOG_DEBUG, "none (ret=%d)\n", len);
             return AV_NOPTS_VALUE;
         }
@@ -715,7 +776,7 @@ static int64_t mpegps_read_dts(AVFormatContext *s, int stream_index,
         }
         avio_skip(s->pb, len);
     }
-    if (s->debug & FF_FDEBUG_TS)
+    if (s->debug & AV_FDEBUG_TS)
         av_log(s, AV_LOG_DEBUG, "pos=0x%"PRIx64" dts=0x%"PRIx64" %0.3f\n",
             pos, dts, dts / 90000.0);
     *ppos = pos;
@@ -862,6 +923,20 @@ static int vobsub_read_header(AVFormatContext *s)
             }
 
             if (!st || st->id != stream_id) {
+                st = NULL;
+                for (i = 0; i < s->nb_streams; i++) {
+                    if (s->streams[i]->id == stream_id) {
+                        st = s->streams[i];
+                        break;
+                    }
+                }
+            }
+            if (!st) {
+                if (s->nb_streams >= FF_ARRAY_ELEMS(vobsub->q)) {
+                    av_log(s, AV_LOG_ERROR, "Maximum number of subtitle streams reached\n");
+                    ret = AVERROR_INVALIDDATA;
+                    goto end;
+                }
                 st = avformat_new_stream(s, NULL);
                 if (!st) {
                     ret = AVERROR(ENOMEM);
@@ -886,14 +961,14 @@ static int vobsub_read_header(AVFormatContext *s)
             timestamp = (hh*3600LL + mm*60LL + ss) * 1000LL + ms + delay;
             timestamp = av_rescale_q(timestamp, av_make_q(1, 1000), st->time_base);
 
-            sub = ff_subtitles_queue_insert(&vobsub->q[s->nb_streams - 1], "", 0, 0);
+            sub = ff_subtitles_queue_insert(&vobsub->q[st->index], "", 0, 0);
             if (!sub) {
                 ret = AVERROR(ENOMEM);
                 goto end;
             }
             sub->pos = pos;
             sub->pts = timestamp;
-            sub->stream_index = s->nb_streams - 1;
+            sub->stream_index = st->index;
 
         } else if (!strncmp(line, "alt:", 4)) {
             const char *p = line + 4;

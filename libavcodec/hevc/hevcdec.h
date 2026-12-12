@@ -32,9 +32,7 @@
 #include "libavcodec/bswapdsp.h"
 #include "libavcodec/cabac.h"
 #include "libavcodec/dovi_rpu.h"
-#include "libavcodec/get_bits.h"
 #include "libavcodec/h2645_parse.h"
-#include "libavcodec/h274.h"
 #include "libavcodec/progressframe.h"
 #include "libavcodec/videodsp.h"
 
@@ -73,7 +71,8 @@
 #define SAMPLE(tab, x, y) ((tab)[(y) * s->sps->width + (x)])
 #define SAMPLE_CTB(tab, x, y) ((tab)[(y) * min_cb_width + (x)])
 
-#define IS_IDR(s) ((s)->nal_unit_type == HEVC_NAL_IDR_W_RADL || (s)->nal_unit_type == HEVC_NAL_IDR_N_LP)
+#define IS_IDR_TYPE(t) ((t) == HEVC_NAL_IDR_W_RADL || (t) == HEVC_NAL_IDR_N_LP)
+#define IS_IDR(s) IS_IDR_TYPE((s)->nal_unit_type)
 #define IS_BLA(s) ((s)->nal_unit_type == HEVC_NAL_BLA_W_RADL || (s)->nal_unit_type == HEVC_NAL_BLA_W_LP || \
                    (s)->nal_unit_type == HEVC_NAL_BLA_N_LP)
 #define IS_IRAP(s) ((s)->nal_unit_type >= HEVC_NAL_BLA_W_LP && (s)->nal_unit_type <= HEVC_NAL_RSV_IRAP_VCL23)
@@ -343,8 +342,6 @@ typedef struct TransformUnit {
     int chroma_mode_c;
     uint8_t is_cu_qp_delta_coded;
     uint8_t is_cu_chroma_qp_offset_coded;
-    int8_t  cu_qp_offset_cb;
-    int8_t  cu_qp_offset_cr;
     uint8_t cross_pf;
 } TransformUnit;
 
@@ -390,17 +387,36 @@ typedef struct HEVCFrame {
     uint8_t flags;
 } HEVCFrame;
 
-typedef struct HEVCLocalContext {
-    uint8_t cabac_state[HEVC_CONTEXTS];
+/* State carried from one CTB to the next within a substream: one per tile
+ * column, or one per row for WPP. */
+typedef struct HEVCSubstream {
+    const uint8_t *data;    ///< CABAC bytes of this substream
+    size_t         size;
+    /* 0: open CABAC on data at first use, 1: already open, continue in it */
+    uint8_t        opened;
 
+    CABACContext cc;
+    uint8_t cabac_state[HEVC_CONTEXTS];
     uint8_t stat_coeff[HEVC_STAT_COEFFS];
 
+    int8_t  qp_y;
+    int     qPy_pred;
     uint8_t first_qp_group;
+    int8_t  cu_qp_offset_cb;
+    int8_t  cu_qp_offset_cr;
+} HEVCSubstream;
+
+typedef struct HEVCLocalContext {
+    HEVCSubstream sub;
 
     void *logctx;
     const struct HEVCContext *parent;
 
-    CABACContext cc;
+    /* Slice being decoded, read instead of HEVCContext so that tiles of
+     * different slices can be decoded interleaved. */
+    const SliceHeader *sh;
+    const RefPicList  *rpl;             ///< reference lists of that slice, NULL for I slices
+    const HEVCFrame   *collocated_ref;  ///< picture read by the temporal MVP, NULL if none
 
     /**
      * This is a pointer to the common CABAC state.
@@ -413,11 +429,6 @@ typedef struct HEVCLocalContext {
      * shared between threads.
      */
     HEVCCABACState *common_cabac_state;
-
-    int8_t qp_y;
-    int8_t curr_qp_y;
-
-    int qPy_pred;
 
     TransformUnit tu;
 
@@ -445,6 +456,10 @@ typedef struct HEVCLocalContext {
     /* properties of the boundary of the current CTB for the purposes
      * of the deblocking filter */
     int boundary_flags;
+
+    /* decoding tiles in parallel: defer tile-boundary BS to a serial pass */
+    int tile_bs_defer;
+    int slice_bs_defer;
 
     // an array of these structs is used for per-thread state - pad its size
     // to avoid false sharing
@@ -488,6 +503,41 @@ typedef struct HEVCLayerContext {
     struct AVRefStructPool *tab_mvf_pool;
     struct AVRefStructPool *rpl_tab_pool;
 } HEVCLayerContext;
+
+/* A slice deferred to be decoded with the rest of its picture. sh is a
+ * shallow copy with the heap arrays cleared, see defer_tile_slice(). */
+typedef struct HEVCTileSlice {
+    SliceHeader sh;
+    const uint8_t *data;
+    int size;
+    int start_ts;
+    int end_ts;
+    int qp_y_seed;      ///< lc[0].qp_y before deferring, the initial QP predictor
+    const RefPicList *rpl;              ///< reference lists of this slice
+    const HEVCFrame *collocated_ref;    ///< temporal MVP target of this slice
+} HEVCTileSlice;
+
+/* One CABAC substream within a tile and the state of the slice it belongs
+ * to. A tile is decoded from one or more segments.
+ */
+typedef struct HEVCTileSegment {
+    const SliceHeader *sh;  ///< header of the slice this segment belongs to
+    const RefPicList *rpl;  ///< reference lists of that slice, NULL for I slices
+    const HEVCFrame *collocated_ref;    ///< temporal MVP target of that slice
+    const uint8_t *data;    ///< start of the CABAC substream
+    size_t size;
+    int qp_y_seed;
+    int start_ts;           ///< first CTB of the segment, in tile scan order
+} HEVCTileSegment;
+
+/* Decoding position within one tile. The segments of the tile are
+ * tile_segments[next_seg, end_seg) in increasing start_ts.
+ */
+typedef struct HEVCTileStream {
+    const HEVCTileSegment *seg; ///< segment being decoded, NULL if none
+    unsigned next_seg;
+    unsigned end_seg;
+} HEVCTileStream;
 
 typedef struct HEVCContext {
     const AVClass *c;  // needed by private avoptions
@@ -533,11 +583,14 @@ typedef struct HEVCContext {
     // NoRaslOutputFlag associated with the last IRAP frame
     int no_rasl_output_flag;
 
+    // The first slice of the current picture was skipped (undecodable RASL
+    // or avctx->skip_frame), so drop its remaining slices too
+    int skipping_frame;
+
     HEVCPredContext hpc;
     HEVCDSPContext hevcdsp;
     VideoDSPContext vdsp;
     BswapDSPContext bdsp;
-    H274FilmGrainDatabase h274db;
 
     /** used on BE to byteswap the lines for checksumming */
     uint8_t *checksum_buf;
@@ -584,6 +637,32 @@ typedef struct HEVCContext {
 
     AVBufferRef *rpu_buf;       ///< 0 or 1 Dolby Vision RPUs.
     DOVIContext dovi_ctx;       ///< Dolby Vision decoding context
+
+    /* Independent slices of one picture that stay within single tiles,
+     * buffered for decoding in row major order. The frame and layer are
+     * kept so that leftovers from another picture are dropped instead of
+     * being decoded into the current frame. The slices of an untiled picture
+     * are buffered here as well, for parallel decoding.
+     */
+    HEVCTileSlice *tile_slices;
+    unsigned nb_tile_slices;
+    unsigned tile_slices_alloc;
+    const HEVCFrame *tile_slices_frame;
+    int tile_slices_layer;
+
+    /* Segments of the picture in the row major traversal, grouped by tile */
+    HEVCTileSegment *tile_segments;
+    unsigned tile_segments_alloc;
+
+    /* One entry per tile */
+    HEVCTileStream *tile_streams;
+    unsigned tile_streams_alloc;
+
+    /* Substream state per tile column, only ever grows */
+    HEVCSubstream *substreams;
+    unsigned nb_substreams;
+
+    int tile_interleave;
 } HEVCContext;
 
 /**
@@ -611,8 +690,7 @@ int ff_hevc_slice_rpl(HEVCContext *s);
 void ff_hevc_save_states(HEVCLocalContext *lc, const HEVCPPS *pps,
                          int ctb_addr_ts);
 int ff_hevc_cabac_init(HEVCLocalContext *lc, const HEVCPPS *pps,
-                       int ctb_addr_ts, const uint8_t *data, size_t size,
-                       int is_wpp);
+                       int ctb_addr_ts);
 int ff_hevc_sao_merge_flag_decode(HEVCLocalContext *lc);
 int ff_hevc_sao_type_idx_decode(HEVCLocalContext *lc);
 int ff_hevc_sao_band_position_decode(HEVCLocalContext *lc);
@@ -709,6 +787,8 @@ void ff_hevc_set_qPy(HEVCLocalContext *lc,
 void ff_hevc_deblocking_boundary_strengths(HEVCLocalContext *lc, const HEVCLayerContext *l,
                                            const HEVCPPS *pps,
                                            int x0, int y0, int log2_trafo_size);
+void ff_hevc_ctb_edge_bs(HEVCLocalContext *lc, const HEVCLayerContext *l,
+                         const HEVCPPS *pps, int x0, int y0, unsigned edges);
 int ff_hevc_cu_qp_delta_sign_flag(HEVCLocalContext *lc);
 int ff_hevc_cu_qp_delta_abs(HEVCLocalContext *lc);
 int ff_hevc_cu_chroma_qp_offset_flag(HEVCLocalContext *lc);
@@ -721,6 +801,20 @@ void ff_hevc_hls_residual_coding(HEVCLocalContext *lc, const HEVCPPS *pps,
 void ff_hevc_hls_mvd_coding(HEVCLocalContext *lc, int x0, int y0, int log2_cb_size);
 
 int ff_hevc_is_alpha_video(const HEVCContext *s);
+
+/**
+ * Resolve the caller's view selection into layers.
+ *
+ * Depends only on the requested view IDs and the VPS, so unlike
+ * layers_active_decode it is already valid before setup_multilayer() runs and
+ * can be used from a hwaccel frame_params()/init() callback.  Auxiliary alpha
+ * video is not covered here, as its layers do not follow view selection.
+ *
+ * @param active_output receives the mask of layers to output
+ * @return number of layers that will be decoded, or a negative error code
+ */
+int ff_hevc_requested_layers(const HEVCContext *s, const HEVCVPS *vps,
+                             unsigned *active_output);
 
 extern const uint8_t ff_hevc_qpel_extra_before[4];
 extern const uint8_t ff_hevc_qpel_extra_after[4];

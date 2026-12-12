@@ -39,6 +39,30 @@ struct AVDeviceInfoList;
  */
 #define FF_INFMT_FLAG_PREFER_CODEC_FRAMERATE                   (1 << 1)
 
+/**
+ * Automatically parse ID3v2 metadata
+ */
+#define FF_INFMT_FLAG_ID3V2_AUTO                               (1 << 2)
+
+/**
+ * Input format stream state
+ * The stream states to be used for FFInputFormat::read_set_state
+ */
+enum FFInputFormatStreamState {
+     FF_INFMT_STATE_PLAY,
+     FF_INFMT_STATE_PAUSE,
+ };
+
+/**
+ * Command handling options
+ * Different options influencing the behaviour of
+ * the FFInputFormat::handle_command callback.
+ */
+enum FFInputFormatCommandOption {
+    FF_INFMT_COMMAND_SUBMIT,
+    FF_INFMT_COMMAND_GET_REPLY,
+};
+
 typedef struct FFInputFormat {
     /**
      * The public AVInputFormat. See avformat.h for it.
@@ -64,6 +88,15 @@ typedef struct FFInputFormat {
      * Tell if a given file has a chance of being parsed as this format.
      * The buffer provided is guaranteed to be AVPROBE_PADDING_SIZE bytes
      * big so you do not have to check for that unless you need more.
+     *
+     * If the final score is not yet resolvable, the special return value
+     * AVERROR(EAGAIN) can be used to signal to the caller that probing must
+     * be tried again with more bytes.
+     *
+     * This is distinct from AVPROBE_SCORE_RETRY, which means "possibly mine,
+     * but if another format is more confident, let it have the file", whereas
+     * AVERROR(EAGAIN) means "possibly mine, don't let another format claim
+     * it until I've seen enough data to make a decision".
      */
     int (*read_probe)(const AVProbeData *);
 
@@ -109,16 +142,40 @@ typedef struct FFInputFormat {
                               int64_t *pos, int64_t pos_limit);
 
     /**
-     * Start/resume playing - only meaningful if using a network-based format
+     * Change the stream state - only meaningful if using a network-based format
      * (RTSP).
      */
-    int (*read_play)(struct AVFormatContext *);
+    int (*read_set_state)(struct AVFormatContext *,
+                          enum FFInputFormatStreamState state);
 
     /**
-     * Pause playing - only meaningful if using a network-based format
-     * (RTSP).
+     * Handle demuxer commands
+     * This callback is used to either send a command to a demuxer
+     * (FF_INFMT_COMMAND_SUBMIT), or to retrieve the reply for
+     * a previously sent command (FF_INFMT_COMMAND_GET_REPLY).
+     *
+     * Demuxers implementing this must return AVERROR(ENOTSUP)
+     * if the provided \p id is not handled by the demuxer.
+     * Demuxers should return AVERROR(EAGAIN) if they can handle
+     * a specific command but are not able to at the moment.
+     * When a reply is requested that is not available yet, the
+     * demuxer should also return AVERROR(EAGAIN).
+     *
+     * Depending on \p opt, the \p data will be either a pointer
+     * to the command payload structure for the specified ID, or
+     * a pointer to the buffer for the command reply for the
+     * specified ID.
+     *
+     * When a command is submitted, before a previous reply
+     * was requested from the demuxer, the demuxer should discard
+     * the old reply.
+     *
+     * @see avformat_send_command()
+     * @see avformat_receive_command_reply()
      */
-    int (*read_pause)(struct AVFormatContext *);
+    int (*handle_command)(struct AVFormatContext *,
+                          enum FFInputFormatCommandOption opt,
+                          enum AVFormatCommandID id, void *data);
 
     /**
      * Seek to timestamp ts.
@@ -147,7 +204,8 @@ typedef struct FFStreamInfo {
     int duration_count;
     int64_t rfps_duration_sum;
     double (*duration_error)[2][MAX_STD_TIMEBASES];
-    int64_t codec_info_duration;
+    int64_t codec_info_duration; /**< Duration used for the probing budget. */
+    int64_t fps_duration;        /**< Duration of non-corrupt FPS samples. */
     int64_t codec_info_duration_fields;
     int frame_delay_evidence;
 
@@ -185,6 +243,12 @@ typedef struct FFStreamInfo {
 int ff_read_packet(AVFormatContext *s, AVPacket *pkt);
 
 void ff_read_frame_flush(AVFormatContext *s);
+
+/**
+ * Reset the read state of one stream as ff_read_frame_flush() does for all
+ * of them, without flushing the packet queue.
+ */
+void ff_read_frame_flush_stream(AVFormatContext *s, AVStream *st);
 
 /**
  * Perform a binary search using av_index_search_timestamp() and
@@ -260,9 +324,9 @@ void ff_rfps_calculate(AVFormatContext *ic);
  * belongs, from a timebase `tb_in` to a timebase `tb_out`.
  *
  * The upper (lower) bound of the output interval is rounded up (down) such that
- * the output interval always falls within the intput interval. The timestamp is
- * rounded to the nearest integer and halfway cases away from zero, and can
- * therefore fall outside of the output interval.
+ * the output interval always falls within the input interval. The timestamp is
+ * rounded to the nearest integer and halfway cases away from zero, then
+ * clamped to the output interval.
  *
  * Useful to simplify the rescaling of the arguments of FFInputFormat::read_seek2()
  *
@@ -336,6 +400,43 @@ int ff_get_extradata(void *logctx, AVCodecParameters *par, AVIOContext *pb, int 
  */
 int ff_find_stream_index(const AVFormatContext *s, int id);
 
+/**
+ * Parse the gapless playback information Apple encoders store in an iTunSMPB
+ * tag. The tag is a list of hexadecimal fields; the ones of interest are
+ *
+ *   <reserved> <priming> <remainder> <valid samples>
+ *
+ * The encoded frames hold the three sample counts back to back, the priming
+ * and remainder samples being encoder artifacts. The counts are returned as
+ * the tag stores them: a caller whose decoder adds a delay of its own, as the
+ * MP3 one does, shifts the valid samples later by that delay, adding it to
+ * the priming and subtracting it from the remainder.
+ *
+ * The counts are returned small enough to be added and rescaled without
+ * overflowing.
+ *
+ * @param value     tag contents
+ * @param priming   samples the encoder added at the start of the stream
+ * @param remainder samples the encoder added at the end of the stream
+ * @param samples   number of valid samples between the two
+ * @return >= 0 if OK, AVERROR_INVALIDDATA if the tag could not be parsed or
+ *         holds counts too large to be sample counts
+ */
+int ff_itunes_parse_smpb(const char *value, int64_t *priming,
+                         int64_t *remainder, int64_t *samples);
+
 int ff_buffer_packet(AVFormatContext *s, AVPacket *pkt);
+
+/**
+ * Apply the end trim of the stream to a packet whose decoded length the
+ * demuxer read from its payload, for a codec without a fixed frame size.
+ * The packet keeps its container duration, which a trimmed last packet
+ * shortens below its decoded length.
+ *
+ * @param samples decoded length of the packet, in samples at the stream
+ *                sample rate
+ * @return 0 or AVERROR(ENOMEM)
+ */
+int ff_end_trim_packet(AVStream *st, AVPacket *pkt, int64_t samples);
 
 #endif /* AVFORMAT_DEMUX_H */

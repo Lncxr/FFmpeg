@@ -23,6 +23,7 @@
 
 #include "config_components.h"
 
+#include "libavutil/attributes.h"
 #include "libavutil/avassert.h"
 #include "libavutil/bprint.h"
 #include "libavutil/crc.h"
@@ -39,6 +40,7 @@
 #include "bytestream.h"
 #include "codec_internal.h"
 #include "decode.h"
+#include "exif_internal.h"
 #include "apng.h"
 #include "png.h"
 #include "pngdsp.h"
@@ -124,7 +126,12 @@ typedef struct PNGDecContext {
     int row_size; /* decompressed row size */
     int pass_row_size; /* decompress row size of the current pass */
     int y;
+    /* sub-8-bit samples of an APNG frame are decoded packed at the start of
+     * the frame row and only moved to the frame position once unpacked */
+    int subframe_packed;
     FFZStream zstream;
+
+    AVBufferRef *exif_data;
 } PNGDecContext;
 
 /* Mask to determine which pixels are valid in a pass */
@@ -215,34 +222,6 @@ static void png_put_interlaced_row(uint8_t *dst, int width,
     }
 }
 
-void ff_add_png_paeth_prediction(uint8_t *dst, uint8_t *src, uint8_t *top,
-                                 int w, int bpp)
-{
-    int i;
-    for (i = 0; i < w; i++) {
-        int a, b, c, p, pa, pb, pc;
-
-        a = dst[i - bpp];
-        b = top[i];
-        c = top[i - bpp];
-
-        p  = b - c;
-        pc = a - c;
-
-        pa = abs(p);
-        pb = abs(pc);
-        pc = abs(p + pc);
-
-        if (pa <= pb && pa <= pc)
-            p = a;
-        else if (pb <= pc)
-            p = b;
-        else
-            p = c;
-        dst[i] = p + src[i];
-    }
-}
-
 #define UNROLL1(bpp, op)                                                      \
     {                                                                         \
         r = dst[0];                                                           \
@@ -282,7 +261,7 @@ void ff_add_png_paeth_prediction(uint8_t *dst, uint8_t *src, uint8_t *top,
 
 /* NOTE: 'dst' can be equal to 'last' */
 void ff_png_filter_row(PNGDSPContext *dsp, uint8_t *dst, int filter_type,
-                       uint8_t *src, uint8_t *last, int size, int bpp)
+                       const uint8_t *src, const uint8_t *last, int size, int bpp)
 {
     int i, p, r, g, b, a;
 
@@ -296,7 +275,7 @@ void ff_png_filter_row(PNGDSPContext *dsp, uint8_t *dst, int filter_type,
         if (bpp == 4) {
             p = *(int *)dst;
             for (; i < size; i += bpp) {
-                unsigned s = *(int *)(src + i);
+                unsigned s = *(const int *)(src + i);
                 p = ((s & 0x7f7f7f7f) + (p & 0x7f7f7f7f)) ^ ((s ^ p) & 0x80808080);
                 *(int *)(dst + i) = p;
             }
@@ -331,7 +310,7 @@ void ff_png_filter_row(PNGDSPContext *dsp, uint8_t *dst, int filter_type,
                 i = w;
             }
         }
-        ff_add_png_paeth_prediction(dst + i, src + i, last + i, size - i, bpp);
+        ff_png_add_paeth_prediction(dst + i, src + i, last + i, size - i, bpp);
         break;
     }
 }
@@ -368,7 +347,8 @@ static void png_handle_row(PNGDecContext *s, uint8_t *dst, ptrdiff_t dst_stride)
     int got_line;
 
     if (!s->interlace_type) {
-        ptr = dst + dst_stride * (s->y + s->y_offset) + s->x_offset * s->bpp;
+        ptr = dst + dst_stride * (s->y + s->y_offset) +
+              (s->subframe_packed ? 0 : s->x_offset * s->bpp);
         if (s->y == 0)
             last_row = s->last_row;
         else
@@ -474,6 +454,9 @@ static int png_decode_idat(PNGDecContext *s, GetByteContext *gb,
     return 0;
 }
 
+/* Hard cap on decompressed zTXt/iCCP payloads to defeat decompression bombs. */
+#define PNG_ZBUF_MAX_DECOMPRESSED (16 * 1024 * 1024)
+
 static int decode_zbuf(AVBPrint *bp, const uint8_t *data,
                        const uint8_t *data_end, void *logctx)
 {
@@ -490,6 +473,13 @@ static int decode_zbuf(AVBPrint *bp, const uint8_t *data,
     av_bprint_init(bp, 0, AV_BPRINT_SIZE_UNLIMITED);
 
     while (zstream->avail_in > 0) {
+        if (bp->len > PNG_ZBUF_MAX_DECOMPRESSED) {
+            av_log(logctx, AV_LOG_ERROR,
+                   "Compressed PNG chunk expands beyond %d bytes, aborting\n",
+                   PNG_ZBUF_MAX_DECOMPRESSED);
+            ret = AVERROR_INVALIDDATA;
+            goto fail;
+        }
         av_bprint_get_buffer(bp, 2, &buf, &buf_size);
         if (buf_size < 2) {
             ret = AVERROR(ENOMEM);
@@ -530,7 +520,7 @@ static char *iso88591_to_utf8(const char *in, size_t size_in)
         return NULL;
     for (i = 0; i < size_in; i++) {
         if (in[i] & 0x80) {
-            *(q++) = 0xC0 | (in[i] >> 6);
+            *(q++) = 0xC0 | ((in[i] >> 6) & 0x3);
             *(q++) = 0x80 | (in[i] & 0x3F);
         } else {
             *(q++) = in[i];
@@ -538,6 +528,98 @@ static char *iso88591_to_utf8(const char *in, size_t size_in)
     }
     *(q++) = 0;
     return out;
+}
+
+static int decode_text_to_exif(PNGDecContext *s, const char *txt_utf8)
+{
+    size_t len = strlen(txt_utf8);
+    const char *ptr = txt_utf8;
+    const char *end = txt_utf8 + len;
+    size_t exif_len = 0;
+    uint8_t *exif_ptr;
+    const uint8_t *exif_end;
+
+    // first we find a newline
+    while (*ptr++ != '\n') {
+        if (ptr >= end)
+            return AVERROR_BUFFER_TOO_SMALL;
+    }
+
+    // we check for "exif" and skip over it
+    if (end - ptr < 4 || strncmp("exif", ptr, 4))
+        return AVERROR_INVALIDDATA;
+    ptr += 3;
+
+    // then we find the next printable non-space character
+    while (!av_isgraph(*++ptr)) {
+        if (ptr >= end)
+            return AVERROR_BUFFER_TOO_SMALL;
+    }
+
+    // parse the length
+    while (av_isdigit(*ptr)) {
+        size_t nlen = exif_len * 10 + (*ptr - '0');
+        if (nlen < exif_len) // overflow
+            return AVERROR_INVALIDDATA;
+        exif_len = nlen;
+        if (++ptr >= end)
+            return AVERROR_BUFFER_TOO_SMALL;
+    }
+
+    // then we find the next printable non-space character
+    while (!av_isgraph(*ptr)) {
+        if (++ptr >= end)
+            return AVERROR_BUFFER_TOO_SMALL;
+    }
+
+    // first condition checks for overflow in 2 * exif_len
+    if (exif_len > SIZE_MAX / 2 || end - ptr < 2 * exif_len)
+        return AVERROR_INVALIDDATA;
+    if (exif_len < 10)
+        return AVERROR_INVALIDDATA;
+
+    av_buffer_unref(&s->exif_data);
+    // the buffer starts with "Exif  " which we skip over
+    // we don't use AV_EXIF_EXIF00 because that disagrees
+    // with the eXIf chunk format
+    s->exif_data = av_buffer_alloc(exif_len - 6);
+    if (!s->exif_data)
+        return AVERROR(ENOMEM);
+
+    // we subtract one because we call ++ptr later
+    // compiler will optimize out the call
+    ptr += strlen("Exif  ") * 2 - 1;
+
+    exif_ptr = s->exif_data->data;
+    exif_end = exif_ptr + s->exif_data->size;
+
+    while (exif_ptr < exif_end) {
+        while (++ptr < end) {
+            if (*ptr >= '0' && *ptr <= '9') {
+                *exif_ptr = (*ptr - '0') << 4;
+                break;
+            }
+            if (*ptr >= 'a' && *ptr <= 'f') {
+                *exif_ptr = (*ptr - 'a' + 10) << 4;
+                break;
+            }
+        }
+        while (++ptr < end) {
+            if (*ptr >= '0' && *ptr <= '9') {
+                *exif_ptr += *ptr - '0';
+                break;
+            }
+            if (*ptr >= 'a' && *ptr <= 'f') {
+                *exif_ptr += *ptr - 'a' + 10;
+                break;
+            }
+        }
+        if (ptr > end)
+            return AVERROR_INVALIDDATA;
+        exif_ptr++;
+    }
+
+    return 0;
 }
 
 static int decode_text_chunk(PNGDecContext *s, GetByteContext *gb, int compressed)
@@ -580,6 +662,17 @@ static int decode_text_chunk(PNGDecContext *s, GetByteContext *gb, int compresse
     if (!kw_utf8) {
         av_free(txt_utf8);
         return AVERROR(ENOMEM);
+    }
+
+    if (!strcmp(kw_utf8, "Raw profile type exif")) {
+        ret = decode_text_to_exif(s, txt_utf8);
+        if (ret < 0) {;
+            av_buffer_unref(&s->exif_data);
+        } else {
+            av_freep(&kw_utf8);
+            av_freep(&txt_utf8);
+            return ret;
+        }
     }
 
     av_dict_set(&s->frame_metadata, kw_utf8, txt_utf8,
@@ -650,6 +743,23 @@ static int decode_phys_chunk(AVCodecContext *avctx, PNGDecContext *s,
     if (avctx->sample_aspect_ratio.num < 0 || avctx->sample_aspect_ratio.den < 0)
         avctx->sample_aspect_ratio = (AVRational){ 0, 1 };
     bytestream2_skip(gb, 1); /* unit specifier */
+
+    return 0;
+}
+
+static int decode_exif_chunk(AVCodecContext *avctx, PNGDecContext *s,
+                             GetByteContext *gb)
+{
+    if (!(s->hdr_state & PNG_IHDR)) {
+        av_log(avctx, AV_LOG_ERROR, "eXIf before IHDR\n");
+        return AVERROR_INVALIDDATA;
+    }
+
+    av_buffer_unref(&s->exif_data);
+    s->exif_data = av_buffer_alloc(bytestream2_get_bytes_left(gb));
+    if (!s->exif_data)
+        return AVERROR(ENOMEM);
+    bytestream2_get_buffer(gb, s->exif_data->data, s->exif_data->size);
 
     return 0;
 }
@@ -811,6 +921,12 @@ static int decode_idat_chunk(AVCodecContext *avctx, PNGDecContext *s,
         s->bpp            = (s->bits_per_pixel + 7) >> 3;
         s->row_size       = (s->cur_w * s->bits_per_pixel + 7) >> 3;
 
+        /* Packed rows of sub-8-bit frames cannot be placed at the frame
+         * offset, as that one is a pixel and not a byte offset. */
+        s->subframe_packed = CONFIG_APNG_DECODER &&
+                             avctx->codec_id == AV_CODEC_ID_APNG &&
+                             s->bits_per_pixel <= 4 && !s->interlace_type;
+
         if ((s->bit_depth == 2 || s->bit_depth == 4 || s->bit_depth == 8) &&
                 s->color_type == PNG_COLOR_TYPE_RGB) {
             avctx->pix_fmt = AV_PIX_FMT_RGB24;
@@ -875,7 +991,18 @@ static int decode_idat_chunk(AVCodecContext *avctx, PNGDecContext *s,
             s->bpp += byte_depth;
         }
 
+        /* PNG spec mandates independent alpha channel */
+        if (s->color_type == PNG_COLOR_TYPE_RGB_ALPHA ||
+            s->color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
+            avctx->alpha_mode = AVALPHA_MODE_STRAIGHT;
+
         ff_progress_frame_unref(&s->picture);
+
+        /* Only the parameters are wanted: no picture is allocated or
+         * decompressed */
+        if (avctx->skip_frame >= AVDISCARD_ALL)
+            return populate_avctx_color_fields(avctx, p);
+
         if (s->dispose_op == APNG_DISPOSE_OP_PREVIOUS) {
             /* We only need a buffer for the current picture. */
             ret = ff_thread_get_buffer(avctx, p, 0);
@@ -1108,76 +1235,96 @@ static int decode_sbit_chunk(AVCodecContext *avctx, PNGDecContext *s,
     return 0;
 }
 
-static void handle_small_bpp(PNGDecContext *s, AVFrame *p)
+/* expand one row of packed sub-8-bit samples to one byte per sample, in place */
+static void unpack_small_row(PNGDecContext *s, uint8_t *pd, int width)
 {
     if (s->bits_per_pixel == 1 && s->color_type == PNG_COLOR_TYPE_PALETTE) {
-        int i, j, k;
-        uint8_t *pd = p->data[0];
-        for (j = 0; j < s->height; j++) {
-            i = s->width / 8;
-            for (k = 7; k >= 1; k--)
-                if ((s->width&7) >= k)
-                    pd[8*i + k - 1] = (pd[i]>>8-k) & 1;
-            for (i--; i >= 0; i--) {
-                pd[8*i + 7]=  pd[i]     & 1;
-                pd[8*i + 6]= (pd[i]>>1) & 1;
-                pd[8*i + 5]= (pd[i]>>2) & 1;
-                pd[8*i + 4]= (pd[i]>>3) & 1;
-                pd[8*i + 3]= (pd[i]>>4) & 1;
-                pd[8*i + 2]= (pd[i]>>5) & 1;
-                pd[8*i + 1]= (pd[i]>>6) & 1;
-                pd[8*i + 0]=  pd[i]>>7;
-            }
-            pd += p->linesize[0];
+        int i, k;
+
+        i = width / 8;
+        for (k = 7; k >= 1; k--)
+            if ((width&7) >= k)
+                pd[8*i + k - 1] = (pd[i]>>8-k) & 1;
+        for (i--; i >= 0; i--) {
+            pd[8*i + 7]=  pd[i]     & 1;
+            pd[8*i + 6]= (pd[i]>>1) & 1;
+            pd[8*i + 5]= (pd[i]>>2) & 1;
+            pd[8*i + 4]= (pd[i]>>3) & 1;
+            pd[8*i + 3]= (pd[i]>>4) & 1;
+            pd[8*i + 2]= (pd[i]>>5) & 1;
+            pd[8*i + 1]= (pd[i]>>6) & 1;
+            pd[8*i + 0]=  pd[i]>>7;
         }
     } else if (s->bits_per_pixel == 2) {
-        int i, j;
-        uint8_t *pd = p->data[0];
-        for (j = 0; j < s->height; j++) {
-            i = s->width / 4;
-            if (s->color_type == PNG_COLOR_TYPE_PALETTE) {
-                if ((s->width&3) >= 3) pd[4*i + 2]= (pd[i] >> 2) & 3;
-                if ((s->width&3) >= 2) pd[4*i + 1]= (pd[i] >> 4) & 3;
-                if ((s->width&3) >= 1) pd[4*i + 0]=  pd[i] >> 6;
-                for (i--; i >= 0; i--) {
-                    pd[4*i + 3]=  pd[i]     & 3;
-                    pd[4*i + 2]= (pd[i]>>2) & 3;
-                    pd[4*i + 1]= (pd[i]>>4) & 3;
-                    pd[4*i + 0]=  pd[i]>>6;
-                }
-            } else {
-                if ((s->width&3) >= 3) pd[4*i + 2]= ((pd[i]>>2) & 3)*0x55;
-                if ((s->width&3) >= 2) pd[4*i + 1]= ((pd[i]>>4) & 3)*0x55;
-                if ((s->width&3) >= 1) pd[4*i + 0]= ( pd[i]>>6     )*0x55;
-                for (i--; i >= 0; i--) {
-                    pd[4*i + 3]= ( pd[i]     & 3)*0x55;
-                    pd[4*i + 2]= ((pd[i]>>2) & 3)*0x55;
-                    pd[4*i + 1]= ((pd[i]>>4) & 3)*0x55;
-                    pd[4*i + 0]= ( pd[i]>>6     )*0x55;
-                }
+        int i;
+
+        i = width / 4;
+        if (s->color_type == PNG_COLOR_TYPE_PALETTE) {
+            if ((width&3) >= 3) pd[4*i + 2]= (pd[i] >> 2) & 3;
+            if ((width&3) >= 2) pd[4*i + 1]= (pd[i] >> 4) & 3;
+            if ((width&3) >= 1) pd[4*i + 0]=  pd[i] >> 6;
+            for (i--; i >= 0; i--) {
+                pd[4*i + 3]=  pd[i]     & 3;
+                pd[4*i + 2]= (pd[i]>>2) & 3;
+                pd[4*i + 1]= (pd[i]>>4) & 3;
+                pd[4*i + 0]=  pd[i]>>6;
             }
-            pd += p->linesize[0];
+        } else {
+            if ((width&3) >= 3) pd[4*i + 2]= ((pd[i]>>2) & 3)*0x55;
+            if ((width&3) >= 2) pd[4*i + 1]= ((pd[i]>>4) & 3)*0x55;
+            if ((width&3) >= 1) pd[4*i + 0]= ( pd[i]>>6     )*0x55;
+            for (i--; i >= 0; i--) {
+                pd[4*i + 3]= ( pd[i]     & 3)*0x55;
+                pd[4*i + 2]= ((pd[i]>>2) & 3)*0x55;
+                pd[4*i + 1]= ((pd[i]>>4) & 3)*0x55;
+                pd[4*i + 0]= ( pd[i]>>6     )*0x55;
+            }
         }
     } else if (s->bits_per_pixel == 4) {
-        int i, j;
-        uint8_t *pd = p->data[0];
-        for (j = 0; j < s->height; j++) {
-            i = s->width/2;
-            if (s->color_type == PNG_COLOR_TYPE_PALETTE) {
-                if (s->width&1) pd[2*i+0]= pd[i]>>4;
-                for (i--; i >= 0; i--) {
-                    pd[2*i + 1] = pd[i] & 15;
-                    pd[2*i + 0] = pd[i] >> 4;
-                }
-            } else {
-                if (s->width & 1) pd[2*i + 0]= (pd[i] >> 4) * 0x11;
-                for (i--; i >= 0; i--) {
-                    pd[2*i + 1] = (pd[i] & 15) * 0x11;
-                    pd[2*i + 0] = (pd[i] >> 4) * 0x11;
-                }
+        int i;
+
+        i = width/2;
+        if (s->color_type == PNG_COLOR_TYPE_PALETTE) {
+            if (width&1) pd[2*i+0]= pd[i]>>4;
+            for (i--; i >= 0; i--) {
+                pd[2*i + 1] = pd[i] & 15;
+                pd[2*i + 0] = pd[i] >> 4;
             }
-            pd += p->linesize[0];
+        } else {
+            if (width & 1) pd[2*i + 0]= (pd[i] >> 4) * 0x11;
+            for (i--; i >= 0; i--) {
+                pd[2*i + 1] = (pd[i] & 15) * 0x11;
+                pd[2*i + 0] = (pd[i] >> 4) * 0x11;
+            }
         }
+    }
+}
+
+static void handle_small_bpp(PNGDecContext *s, AVFrame *p)
+{
+    uint8_t *pd = p->data[0];
+
+    for (int j = 0; j < s->height; j++) {
+        unpack_small_row(s, pd, s->width);
+        pd += p->linesize[0];
+    }
+}
+
+/* The offsets of an APNG frame are pixel offsets, so they cannot be applied
+ * to the packed rows: those are decoded at the start of the frame row and
+ * moved to their position within the frame once unpacked. */
+static void handle_small_bpp_apng(PNGDecContext *s, AVFrame *p)
+{
+    /* one byte per sample once unpacked, that is one palette index or one
+     * gray sample per pixel */
+    const int bpp = s->channels;
+    uint8_t *pd = p->data[0] + s->y_offset * p->linesize[0];
+
+    for (int j = 0; j < s->cur_h; j++) {
+        unpack_small_row(s, pd, s->cur_w);
+        if (s->x_offset)
+            memmove(pd + s->x_offset * bpp, pd, s->cur_w * bpp);
+        pd += p->linesize[0];
     }
 }
 
@@ -1393,10 +1540,8 @@ static int decode_frame_common(AVCodecContext *avctx, PNGDecContext *s,
         length = bytestream2_get_bytes_left(&s->gb);
         if (length <= 0) {
 
-            if (avctx->codec_id == AV_CODEC_ID_PNG &&
-                avctx->skip_frame == AVDISCARD_ALL) {
+            if (avctx->skip_frame >= AVDISCARD_ALL)
                 return 0;
-            }
 
             if (CONFIG_APNG_DECODER && avctx->codec_id == AV_CODEC_ID_APNG && length == 0) {
                 if (!(s->pic_state & PNG_IDAT))
@@ -1483,12 +1628,15 @@ static int decode_frame_common(AVCodecContext *avctx, PNGDecContext *s,
                 goto fail;
             }
             bytestream2_get_be32(&gb_chunk);
-            /* fallthrough */
+            av_fallthrough;
         case MKTAG('I', 'D', 'A', 'T'):
             if (CONFIG_APNG_DECODER && avctx->codec_id == AV_CODEC_ID_APNG && !decode_next_dat)
                 continue;
             if ((ret = decode_idat_chunk(avctx, s, &gb_chunk, p)) < 0)
                 goto fail;
+            /* The parameters are all known at the first IDAT or fdAT */
+            if (avctx->skip_frame >= AVDISCARD_ALL)
+                goto exit_loop;
             break;
         case MKTAG('P', 'L', 'T', 'E'):
             decode_plte_chunk(avctx, s, &gb_chunk);
@@ -1594,6 +1742,11 @@ static int decode_frame_common(AVCodecContext *avctx, PNGDecContext *s,
             s->mdcv_max_lum = bytestream2_get_be32u(&gb_chunk);
             s->mdcv_min_lum = bytestream2_get_be32u(&gb_chunk);
             break;
+        case MKTAG('e', 'X', 'I', 'f'):
+            ret = decode_exif_chunk(avctx, s, &gb_chunk);
+            if (ret < 0)
+                goto fail;
+            break;
         case MKTAG('I', 'E', 'N', 'D'):
             if (!(s->pic_state & PNG_ALLIMAGE))
                 av_log(avctx, AV_LOG_ERROR, "IEND without all image\n");
@@ -1609,18 +1762,31 @@ exit_loop:
     if (!p)
         return AVERROR_INVALIDDATA;
 
-    if (avctx->codec_id == AV_CODEC_ID_PNG &&
-        avctx->skip_frame == AVDISCARD_ALL) {
+    if (avctx->skip_frame >= AVDISCARD_ALL)
         return 0;
-    }
 
     if (percent_missing(s) > avctx->discard_damaged_percentage) {
         ret = AVERROR_INVALIDDATA;
         goto fail;
     }
 
-    if (s->bits_per_pixel <= 4)
-        handle_small_bpp(s, p);
+    if (s->bits_per_pixel <= 4) {
+        if (CONFIG_APNG_DECODER && s->subframe_packed)
+            handle_small_bpp_apng(s, p);
+        else
+            handle_small_bpp(s, p);
+    }
+
+    if (s->exif_data) {
+        // we swap because ff_decode_exif_attach_buffer adds to p->metadata
+        FFSWAP(AVDictionary *, p->metadata, s->frame_metadata);
+        ret = ff_decode_exif_attach_buffer(avctx, p, &s->exif_data, AV_EXIF_TIFF_HEADER);
+        FFSWAP(AVDictionary *, p->metadata, s->frame_metadata);
+        if (ret < 0) {
+            av_log(avctx, AV_LOG_WARNING, "unable to attach EXIF buffer\n");
+            return ret;
+        }
+    }
 
     if (s->color_type == PNG_COLOR_TYPE_PALETTE && avctx->codec_id == AV_CODEC_ID_APNG) {
         for (int y = 0; y < s->height; y++) {
@@ -1738,7 +1904,11 @@ static int output_frame(PNGDecContext *s, AVFrame *f)
         stereo3d->flags = s->stereo_mode ? 0 : AV_STEREO3D_FLAG_INVERT;
     }
 
-    FFSWAP(AVDictionary*, f->metadata, s->frame_metadata);
+    ret = av_dict_copy(&f->metadata, s->frame_metadata, 0);
+    if (ret < 0)
+        goto fail;
+
+    av_dict_free(&s->frame_metadata);
 
     return 0;
 fail:
@@ -1833,6 +2003,9 @@ static int decode_frame_apng(AVCodecContext *avctx, AVFrame *p,
     if ((ret = decode_frame_common(avctx, s, p, avpkt)) < 0)
         return ret;
 
+    if (avctx->skip_frame >= AVDISCARD_ALL)
+        return bytestream2_tell(&s->gb);
+
     if (!(s->pic_state & PNG_ALLIMAGE))
         av_log(avctx, AV_LOG_WARNING, "Frame did not contain a complete image\n");
     if (!(s->pic_state & (PNG_ALLIMAGE|PNG_IDAT)))
@@ -1914,6 +2087,7 @@ static av_cold int png_dec_end(AVCodecContext *avctx)
     s->tmp_row_size = 0;
 
     av_freep(&s->iccp_data);
+    av_buffer_unref(&s->exif_data);
     av_dict_free(&s->frame_metadata);
     ff_inflate_end(&s->zstream);
 
@@ -1932,7 +2106,8 @@ const FFCodec ff_apng_decoder = {
     FF_CODEC_DECODE_CB(decode_frame_apng),
     UPDATE_THREAD_CONTEXT(update_thread_context),
     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_FRAME_THREADS,
-    .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP |
+    .caps_internal  = FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM |
+                      FF_CODEC_CAP_INIT_CLEANUP |
                       FF_CODEC_CAP_USES_PROGRESSFRAMES |
                       FF_CODEC_CAP_ICC_PROFILES,
 };

@@ -1,4 +1,4 @@
-ff215eb039c4d2ef34b891c25ffe0fbd *tests/data/fate/vsynth3-mjpeg-444.avi
-53958 tests/data/fate/vsynth3-mjpeg-444.avi
-8bbbfeab8b3f6788719e1f0f77ce8612 *tests/data/fate/vsynth3-mjpeg-444.out.rawvideo
+e559a8d7018f611a9670b9b2b43010cd *tests/data/fate/vsynth3-mjpeg-444.avi
+49980 tests/data/fate/vsynth3-mjpeg-444.avi
+1e39838a62f6bddfff9b19aa269ac524 *tests/data/fate/vsynth3-mjpeg-444.out.rawvideo
 stddev:    8.21 PSNR: 29.84 MAXDIFF:   58 bytes:    86700/    86700

@@ -621,7 +621,7 @@ static int count_hq_slice(SliceArgs *slice, int quant_idx)
     return bits;
 }
 
-/* Approaches the best possible quantizer asymptotically, its kinda exaustive
+/* Approaches the best possible quantizer asymptotically, its kinda exhaustive
  * but we have a LUT to get the coefficient size in bits. Guaranteed to never
  * overshoot, which is apparently very important when streaming */
 static int rate_control(AVCodecContext *avctx, void *arg)
@@ -1090,6 +1090,14 @@ static av_cold int vc2_encode_init(AVCodecContext *avctx)
     if ((s->slice_width > avctx->width) ||
         (s->slice_height > avctx->height)) {
         av_log(avctx, AV_LOG_ERROR, "Slice size is bigger than the image!\n");
+        return AVERROR(EINVAL);
+    }
+
+    if (s->wavelet_idx != VC2_TRANSFORM_9_7  &&
+        s->wavelet_idx != VC2_TRANSFORM_5_3  &&
+        s->wavelet_idx != VC2_TRANSFORM_HAAR &&
+        s->wavelet_idx != VC2_TRANSFORM_HAAR_S) {
+        av_log(avctx, AV_LOG_ERROR, "Unsupported wavelet type %d\n", s->wavelet_idx);
         return AVERROR(EINVAL);
     }
 

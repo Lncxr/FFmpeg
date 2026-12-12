@@ -62,11 +62,7 @@ static const uint8_t * const ff_h264_last_coeff_flag_offset_8x8 = ff_h264_cabac_
 
 #if !defined(get_cabac_bypass) || !defined(get_cabac_terminate)
 static void refill(CABACContext *c){
-#if CABAC_BITS == 16
-        c->low+= (c->bytestream[0]<<9) + (c->bytestream[1]<<1);
-#else
-        c->low+= c->bytestream[0]<<1;
-#endif
+    c->low+= (c->bytestream[0]<<9) + (c->bytestream[1]<<1);
     c->low -= CABAC_MASK;
 #if !UNCHECKED_BITSTREAM_READER
     if (c->bytestream < c->bytestream_end)
@@ -98,11 +94,7 @@ static void refill2(CABACContext *c){
 
     x= -CABAC_MASK;
 
-#if CABAC_BITS == 16
-        x+= (c->bytestream[0]<<9) + (c->bytestream[1]<<1);
-#else
-        x+= c->bytestream[0]<<1;
-#endif
+    x+= (c->bytestream[0]<<9) + (c->bytestream[1]<<1);
 
     c->low += x<<i;
 #if !UNCHECKED_BITSTREAM_READER
@@ -137,16 +129,16 @@ static av_always_inline int get_cabac_inline(CABACContext *c, uint8_t * const st
 }
 #endif
 
-static int av_noinline av_unused get_cabac_noinline(CABACContext *c, uint8_t * const state){
+av_unused av_noinline static int get_cabac_noinline(CABACContext *c, uint8_t * const state){
     return get_cabac_inline(c,state);
 }
 
-static int av_unused get_cabac(CABACContext *c, uint8_t * const state){
+av_unused static int get_cabac(CABACContext *c, uint8_t * const state){
     return get_cabac_inline(c,state);
 }
 
 #ifndef get_cabac_bypass
-static int av_unused get_cabac_bypass(CABACContext *c){
+av_unused static int get_cabac_bypass(CABACContext *c){
     int range;
     c->low += c->low;
 
@@ -184,7 +176,7 @@ static av_always_inline int get_cabac_bypass_sign(CABACContext *c, int val){
  * @return the number of bytes read or 0 if no end
  */
 #ifndef get_cabac_terminate
-static int av_unused get_cabac_terminate(CABACContext *c){
+av_unused static int get_cabac_terminate(CABACContext *c){
     c->range -= 2;
     if(c->low < c->range<<(CABAC_BITS+1)){
         renorm_cabac_decoder_once(c);
@@ -200,15 +192,13 @@ static int av_unused get_cabac_terminate(CABACContext *c){
  * @return the address of the first skipped byte or NULL if there's less than @p n bytes left
  */
 #ifndef skip_bytes
-static av_unused const uint8_t* skip_bytes(CABACContext *c, int n) {
+av_unused static const uint8_t* skip_bytes(CABACContext *c, int n) {
     const uint8_t *ptr = c->bytestream;
 
     if (c->low & 0x1)
         ptr--;
-#if CABAC_BITS == 16
     if (c->low & 0x1FF)
         ptr--;
-#endif
     if ((int) (c->bytestream_end - ptr) < n)
         return NULL;
     if (ff_init_cabac_decoder(c, ptr + n, c->bytestream_end - ptr - n) < 0)

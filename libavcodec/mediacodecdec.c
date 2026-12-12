@@ -39,13 +39,14 @@
 #include "h264_parse.h"
 #include "h264_ps.h"
 #include "hevc/parse.h"
+#include "hevc/sei.h"
 #include "hwconfig.h"
 #include "internal.h"
 #include "jni.h"
 #include "mediacodec_wrapper.h"
 #include "mediacodecdec_common.h"
 
-typedef struct MediaCodecH264DecContext {
+typedef struct MediaCodecContext {
 
     AVClass *avclass;
 
@@ -59,11 +60,11 @@ typedef struct MediaCodecH264DecContext {
     int use_ndk_codec;
     // Ref. MediaFormat KEY_OPERATING_RATE
     int operating_rate;
-} MediaCodecH264DecContext;
+} MediaCodecContext;
 
 static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
 {
-    MediaCodecH264DecContext *s = avctx->priv_data;
+    MediaCodecContext *s = avctx->priv_data;
 
     ff_mediacodec_dec_close(avctx, s->ctx);
     s->ctx = NULL;
@@ -98,7 +99,7 @@ static int h2645_ps_to_nalu(const uint8_t *src, int src_size, uint8_t **out, int
 
     /* Escape 0x00, 0x00, 0x0{0-3} pattern */
     for (i = 4; i < *out_size; i++) {
-        if (i < *out_size - 3 &&
+        if (i < *out_size - 2 &&
             p[i + 0] == 0 &&
             p[i + 1] == 0 &&
             p[i + 2] <= 3) {
@@ -274,6 +275,7 @@ static int hevc_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
     }
 
 done:
+    ff_hevc_reset_sei(&sei);
     ff_hevc_ps_uninit(&ps);
 
     av_freep(&vps_data);
@@ -305,6 +307,24 @@ static int common_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
 }
 #endif
 
+/* A MediaFormat color standard fixes both the primaries and the matrix.
+ * Only hint one when the container's primaries and matrix agree on it.
+ * BT470BG and SMPTE170M are the same matrix,
+ * so for BT.601 the primaries decide between PAL and NTSC.
+ */
+static int mediacodec_color_standard_hint(AVCodecContext *avctx)
+{
+    int standard = ff_AMediaFormatColorStandard_from_AVColorPrimaries(avctx->color_primaries);
+    enum AVColorSpace space = avctx->colorspace;
+
+    if (standard == COLOR_STANDARD_BT601_PAL || standard == COLOR_STANDARD_BT601_NTSC)
+        return space == AVCOL_SPC_BT470BG || space == AVCOL_SPC_SMPTE170M ?
+               standard : COLOR_STANDARD_UNSPECIFIED;
+
+    return ff_AMediaFormatColorStandard_from_AVColorSpace(space) == standard ?
+           standard : COLOR_STANDARD_UNSPECIFIED;
+}
+
 static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
 {
     int ret;
@@ -313,7 +333,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
     const char *codec_mime = NULL;
 
     FFAMediaFormat *format = NULL;
-    MediaCodecH264DecContext *s = avctx->priv_data;
+    MediaCodecContext *s = avctx->priv_data;
 
     if (s->use_ndk_codec < 0)
         s->use_ndk_codec = !av_jni_get_java_vm(avctx);
@@ -434,6 +454,17 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
     if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
         ff_AMediaFormat_setInt32(format, "width", avctx->width);
         ff_AMediaFormat_setInt32(format, "height", avctx->height);
+
+        ret = ff_AMediaFormatColorRange_from_AVColorRange(avctx->color_range);
+        if (ret != COLOR_RANGE_UNSPECIFIED)
+            ff_AMediaFormat_setInt32(format, "color-range", ret);
+        ret = mediacodec_color_standard_hint(avctx);
+        if (ret != COLOR_STANDARD_UNSPECIFIED)
+            ff_AMediaFormat_setInt32(format, "color-standard", ret);
+        ret = ff_AMediaFormatColorTransfer_from_AVColorTransfer(avctx->color_trc);
+        if (ret != COLOR_TRANSFER_UNSPECIFIED)
+            ff_AMediaFormat_setInt32(format, "color-transfer", ret);
+        ret = 0;
     } else {
         ff_AMediaFormat_setInt32(format, "channel-count", avctx->ch_layout.nb_channels);
         ff_AMediaFormat_setInt32(format, "sample-rate", avctx->sample_rate);
@@ -488,7 +519,7 @@ done:
 
 static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
 {
-    MediaCodecH264DecContext *s = avctx->priv_data;
+    MediaCodecContext *s = avctx->priv_data;
     int ret;
     ssize_t index;
 
@@ -571,7 +602,7 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
 
 static void mediacodec_decode_flush(AVCodecContext *avctx)
 {
-    MediaCodecH264DecContext *s = avctx->priv_data;
+    MediaCodecContext *s = avctx->priv_data;
 
     av_packet_unref(&s->buffered_pkt);
 
@@ -591,7 +622,7 @@ static const AVCodecHWConfigInternal *const mediacodec_hw_configs[] = {
     NULL
 };
 
-#define OFFSET(x) offsetof(MediaCodecH264DecContext, x)
+#define OFFSET(x) offsetof(MediaCodecContext, x)
 #define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
 static const AVOption ff_mediacodec_vdec_options[] = {
     { "delay_flush", "Delay flush until hw output buffers are returned to the decoder",
@@ -619,7 +650,7 @@ const FFCodec ff_ ## short_name ## _mediacodec_decoder = {                      
     .p.type         = AVMEDIA_TYPE_VIDEO,                                                      \
     .p.id           = codec_id,                                                                \
     .p.priv_class   = &ff_##short_name##_mediacodec_dec_class,                                 \
-    .priv_data_size = sizeof(MediaCodecH264DecContext),                                        \
+    .priv_data_size = sizeof(MediaCodecContext),                                               \
     .init           = mediacodec_decode_init,                                                  \
     FF_CODEC_RECEIVE_FRAME_CB(mediacodec_receive_frame),                                       \
     .flush          = mediacodec_decode_flush,                                                 \
@@ -677,14 +708,14 @@ static const AVClass ff_##short_name##_mediacodec_dec_class = { \
 };
 
 #define DECLARE_MEDIACODEC_ADEC(short_name, full_name, codec_id, bsf)                          \
-DECLARE_MEDIACODEC_VCLASS(short_name)                                                          \
+DECLARE_MEDIACODEC_ACLASS(short_name)                                                          \
 const FFCodec ff_ ## short_name ## _mediacodec_decoder = {                                     \
     .p.name         = #short_name "_mediacodec",                                               \
     CODEC_LONG_NAME(full_name " Android MediaCodec decoder"),                                  \
     .p.type         = AVMEDIA_TYPE_AUDIO,                                                      \
     .p.id           = codec_id,                                                                \
     .p.priv_class   = &ff_##short_name##_mediacodec_dec_class,                                 \
-    .priv_data_size = sizeof(MediaCodecH264DecContext),                                        \
+    .priv_data_size = sizeof(MediaCodecContext),                                               \
     .init           = mediacodec_decode_init,                                                  \
     FF_CODEC_RECEIVE_FRAME_CB(mediacodec_receive_frame),                                       \
     .flush          = mediacodec_decode_flush,                                                 \

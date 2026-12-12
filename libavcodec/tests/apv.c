@@ -285,7 +285,7 @@ static int random_coeff(AVLFG *lfg)
 
 static int random_run(AVLFG *lfg)
 {
-    // Expoenential distrbution of run lengths.
+    // Expoenential distribution of run lengths.
     unsigned int random = av_lfg_get(lfg);
     for (int len = 0;; len++) {
         if (random & (1 << len))
@@ -313,7 +313,7 @@ static int test_apv_entropy_decode_block(void)
         APVEntropyState state, save_state;
         int16_t block[64];
         int16_t block_test1[64];
-        int16_t block_test2[64];
+        int16_t block_test2[APV_ENTROPY_COEFF_SIZE];
         uint8_t buffer[1024];
         PutBitContext pbc;
         GetBitContext gbc;

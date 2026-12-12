@@ -81,7 +81,8 @@ static av_cold int raw_init_decoder(AVCodecContext *avctx)
     else if (avctx->codec_tag == MKTAG('W', 'R', 'A', 'W'))
         avctx->pix_fmt = avpriv_pix_fmt_find(PIX_FMT_LIST_AVI,
                                       avctx->bits_per_coded_sample);
-    else if (avctx->codec_tag && (avctx->codec_tag & 0xFFFFFF) != MKTAG('B','I','T', 0))
+    else if (avctx->codec_tag && (avctx->codec_tag & 0xFFFFFF) != MKTAG('B','I','T', 0) &&
+             avctx->codec_tag != MKTAG('u','n','c','v'))
         avctx->pix_fmt = avpriv_pix_fmt_find(PIX_FMT_LIST_RAW, avctx->codec_tag);
     else if (avctx->pix_fmt == AV_PIX_FMT_NONE && avctx->bits_per_coded_sample)
         avctx->pix_fmt = avpriv_pix_fmt_find(PIX_FMT_LIST_AVI,
@@ -122,8 +123,14 @@ static av_cold int raw_init_decoder(AVCodecContext *avctx)
         context->is_nut_pal8 = 1;
 
     if (avctx->codec_tag == AV_RL32("yuv2") &&
-        avctx->pix_fmt   == AV_PIX_FMT_YUYV422)
+        avctx->pix_fmt   == AV_PIX_FMT_YUYV422) {
         context->is_yuv2 = 1;
+        /* QuickTime Component Video is full range BT.601 */
+        if (avctx->color_range == AVCOL_RANGE_UNSPECIFIED)
+            avctx->color_range = AVCOL_RANGE_JPEG;
+        if (avctx->colorspace == AVCOL_SPC_UNSPECIFIED)
+            avctx->colorspace = AVCOL_SPC_SMPTE170M;
+    }
 
     return 0;
 }
@@ -205,6 +212,12 @@ static int raw_decode(AVCodecContext *avctx, AVFrame *frame,
         (context->is_mono || context->is_pal8) &&
         (!avctx->codec_tag || avctx->codec_tag == MKTAG('r','a','w',' ') ||
                 context->is_nut_mono || context->is_nut_pal8)) {
+        int bits = context->is_mono ? 1 :
+                   avctx->bits_per_coded_sample ? avctx->bits_per_coded_sample : 8;
+        if (stride < ((int64_t)avctx->width * bits + 7) / 8) {
+            av_log(avctx, AV_LOG_ERROR, "Packet too small (%d)\n", avpkt->size);
+            return AVERROR_INVALIDDATA;
+        }
         context->is_1_2_4_8_bpp = 1;
         if (context->is_mono) {
             int row_bytes = avctx->width / 8 + (avctx->width & 7 ? 1 : 0);
@@ -388,6 +401,7 @@ static int raw_decode(AVCodecContext *avctx, AVFrame *frame,
         avctx->pix_fmt==AV_PIX_FMT_MONOWHITE ||
         avctx->pix_fmt==AV_PIX_FMT_MONOBLACK ||
         avctx->pix_fmt==AV_PIX_FMT_PAL8) &&
+        avctx->codec_tag != MKTAG('u', 'n', 'c', 'v') &&
         FFALIGN(frame->linesize[0], linesize_align) * avctx->height <= buf_size)
         frame->linesize[0] = FFALIGN(frame->linesize[0], linesize_align);
 
@@ -422,7 +436,8 @@ static int raw_decode(AVCodecContext *avctx, AVFrame *frame,
         avctx->codec_tag == MKTAG('Y', 'V', 'U', '9'))
         FFSWAP(uint8_t *, frame->data[1], frame->data[2]);
 
-    if (avctx->codec_tag == AV_RL32("I420") && (avctx->width+1)*(avctx->height+1) * 3/2 == buf_size) {
+    if (avctx->codec_tag == AV_RL32("I420") && !((avctx->width | avctx->height) & 1) &&
+        (avctx->width+1)*(avctx->height+1) * 3/2 == buf_size) {
         frame->data[1] = frame->data[1] +  (avctx->width+1)*(avctx->height+1) -avctx->width*avctx->height;
         frame->data[2] = frame->data[2] + ((avctx->width+1)*(avctx->height+1) -avctx->width*avctx->height)*5/4;
     }

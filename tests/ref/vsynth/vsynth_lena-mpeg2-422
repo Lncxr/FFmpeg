@@ -1,4 +1,4 @@
-87e5c69775b363db649c253050536045 *tests/data/fate/vsynth_lena-mpeg2-422.mpeg2video
-361341 tests/data/fate/vsynth_lena-mpeg2-422.mpeg2video
-93cefcf101e6d0814acfaa626a02be90 *tests/data/fate/vsynth_lena-mpeg2-422.out.rawvideo
-stddev:    2.97 PSNR: 38.67 MAXDIFF:   57 bytes:  7603200/  7603200
+d9b082291d1ff5fa8bbee9bc2bfa1aa4 *tests/data/fate/vsynth_lena-mpeg2-422.mpeg2video
+360931 tests/data/fate/vsynth_lena-mpeg2-422.mpeg2video
+f06679fc311e58c8d7fc8482e6af4c87 *tests/data/fate/vsynth_lena-mpeg2-422.out.rawvideo
+stddev:    2.95 PSNR: 38.72 MAXDIFF:   60 bytes:  7603200/  7603200

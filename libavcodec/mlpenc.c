@@ -46,7 +46,7 @@
 
 #define MLP_MIN_LPC_ORDER      1
 #define MLP_MAX_LPC_ORDER      8
-#define MLP_MIN_LPC_SHIFT      0
+#define MLP_MIN_LPC_SHIFT      8
 #define MLP_MAX_LPC_SHIFT     15
 
 typedef struct RestartHeader {
@@ -521,10 +521,7 @@ static av_cold int mlp_encode_init(AVCodecContext *avctx)
         ctx->fs                   = 0x10 + 2;
         break;
     default:
-        av_log(avctx, AV_LOG_ERROR, "Unsupported sample rate %d. Supported "
-                            "sample rates are 44100, 88200, 176400, 48000, "
-                            "96000, and 192000.\n", avctx->sample_rate);
-        return AVERROR(EINVAL);
+        av_unreachable("Checked via CODEC_SAMPLERATES");
     }
     ctx->coded_sample_rate[1] = -1 & 0xf;
 
@@ -547,9 +544,7 @@ static av_cold int mlp_encode_init(AVCodecContext *avctx)
         avctx->bits_per_raw_sample = 24;
         break;
     default:
-        av_log(avctx, AV_LOG_ERROR, "Sample format not supported. "
-               "Only 16- and 24-bit samples are supported.\n");
-        return AVERROR(EINVAL);
+        av_unreachable("Checked via CODEC_SAMPLEFMTS");
     }
     ctx->coded_sample_fmt[1] = -1 & 0xf;
 
@@ -613,7 +608,7 @@ static av_cold int mlp_encode_init(AVCodecContext *avctx)
             ctx->thd_substream_info  = 0x3C;
             break;
         default:
-            av_assert1(!"AVCodec.ch_layouts needs to be updated");
+            av_unreachable("Checked via CODEC_CH_LAYOUTS");
         }
         ctx->flags = 0;
         ctx->channel_occupancy = 0;
@@ -1365,6 +1360,10 @@ static void set_filter(MLPEncodeContext *ctx, MLPSubstream *s,
     } else {
         int32_t *lpc_samples = ctx->lpc_sample_buffer;
         int32_t *fcoeff = cp->coeff[FIR];
+        const int precision = FFMAX(ctx->lpc_coeff_precision, 1); /* includes the sign bit */
+        /* Allow a smaller analysis shift only if the coefficients can be
+         * rescaled to the minimum bitstream shift in 16 signed bits. */
+        const int min_shift = FFMAX(0, MLP_MIN_LPC_SHIFT - (16 - precision));
         int shift[MAX_LPC_ORDER];
         int order;
 
@@ -1380,10 +1379,10 @@ static void set_filter(MLPEncodeContext *ctx, MLPSubstream *s,
         order = ff_lpc_calc_coefs(&ctx->lpc_ctx, ctx->lpc_sample_buffer,
                                   lpc_samples - ctx->lpc_sample_buffer,
                                   MLP_MIN_LPC_ORDER, dp1->max_order[channel],
-                                  ctx->lpc_coeff_precision,
+                                  precision,
                                   s->coefs[channel], shift, ctx->lpc_type, ctx->lpc_passes,
-                                  ctx->prediction_order, MLP_MIN_LPC_SHIFT,
-                                  MLP_MAX_LPC_SHIFT, 0);
+                                  ctx->prediction_order, min_shift,
+                                  MLP_MAX_LPC_SHIFT, MLP_MIN_LPC_SHIFT);
 
         fp->order = order;
         fp->shift = order ? shift[order-1] : 0;
@@ -1391,6 +1390,12 @@ static void set_filter(MLPEncodeContext *ctx, MLPSubstream *s,
         for (unsigned int i = 0; i < order; i++)
             fcoeff[i] = s->coefs[channel][order-1][i];
 
+        if (order && fp->shift < MLP_MIN_LPC_SHIFT) {
+            int scale = 1 << (MLP_MIN_LPC_SHIFT - fp->shift);
+            for (int i = 0; i < order; i++)
+                fcoeff[i] *= scale;
+            fp->shift = MLP_MIN_LPC_SHIFT;
+        }
         code_filter_coeffs(ctx, fp, fcoeff);
     }
 }
@@ -2246,10 +2251,9 @@ input_and_return:
         avctx->frame_num++;
 
     if (bytes_written > 0) {
-        ff_af_queue_remove(&ctx->afq,
-                           FFMIN(avctx->frame_size, ctx->afq.remaining_samples),
-                           &avpkt->pts,
-                           &avpkt->duration);
+        ret = ff_af_queue_remove(&ctx->afq, avctx->frame_size, avpkt);
+        if (ret < 0)
+            return ret;
 
         av_shrink_packet(avpkt, bytes_written);
 

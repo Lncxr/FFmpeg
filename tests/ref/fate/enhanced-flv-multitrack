@@ -1,3 +1,5 @@
+09cbd016864cea6b7ea1d61318eefdec *tests/data/fate/enhanced-flv-multitrack.flv
+4696849 tests/data/fate/enhanced-flv-multitrack.flv
 #extradata 0:       46, 0x6fed1203
 #extradata 1:       26, 0x5e13070a
 #extradata 2:       12, 0x044800b1
@@ -31,7 +33,7 @@
 #media_type 4: video
 #codec_id 4: av1
 #dimensions 4: 1920x1080
-#sar 4: 0/1
+#sar 4: 1/1
 #tb 5: 1/1000
 #media_type 5: audio
 #codec_id 5: flac

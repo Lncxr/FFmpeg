@@ -31,6 +31,9 @@
 
 #include <stdint.h>
 
+#include "libavutil/attributes_internal.h"
+#include "libavutil/fixed_dsp.h"
+#include "libavutil/float_dsp.h"
 #include "libavutil/mem_internal.h"
 #include "libavutil/tx.h"
 
@@ -124,14 +127,14 @@ typedef struct SpectralBandReplication SpectralBandReplication;
 typedef struct AACSBRContext {
     int (*sbr_lf_gen)(SpectralBandReplication *sbr,
                       INTFLOAT X_low[32][40][2], const INTFLOAT W[2][32][32][2],
-                      int buf_idx);
+                      int buf_idx, int numTimeSlots);
     void (*sbr_hf_assemble)(INTFLOAT Y1[38][64][2],
                             const INTFLOAT X_high[64][40][2],
                             SpectralBandReplication *sbr, SBRData *ch_data,
                             const int e_a[2]);
     int (*sbr_x_gen)(SpectralBandReplication *sbr, INTFLOAT X[2][38][64],
                      const INTFLOAT Y0[38][64][2], const INTFLOAT Y1[38][64][2],
-                     const INTFLOAT X_low[32][40][2], int ch);
+                     const INTFLOAT X_low[32][40][2], int ch, int numTimeSlots);
     void (*sbr_hf_inverse_filter)(SBRDSPContext *dsp,
                                   INTFLOAT (*alpha0)[2], INTFLOAT (*alpha1)[2],
                                   const INTFLOAT X_low[32][40][2], int k0);
@@ -221,6 +224,48 @@ struct SpectralBandReplication {
     av_tx_fn           mdct_fn;
     SBRDSPContext      dsp;
     AACSBRContext      c;
+    void              *logctx;
 };
+
+FF_VISIBILITY_PUSH_HIDDEN
+extern const VLCElem *ff_aac_sbr_vlc[10];
+
+void ff_aac_sbr_common_init_once(void);
+
+/** Initialize an SBR context allocated and zeroed by the caller. */
+int AAC_RENAME(ff_sbr_ctx_init)(SpectralBandReplication *sbr, void *logctx,
+                                int id_aac);
+void AAC_RENAME(ff_sbr_ctx_close)(SpectralBandReplication *sbr);
+
+/**
+ * Decode Spectral Band Replication extension data; reference: table 4.55.
+ * sbr->sample_rate must be set. gb is positioned after the 4 bit
+ * extension_type, which cnt includes.
+ *
+ * @param   crc flag indicating the presence of CRC checksum
+ * @param   cnt length of TYPE_FIL syntactic element in bytes
+ * @param   ps_found set to 1 if Parametric Stereo data was read, left
+ *                   unchanged otherwise
+ *
+ * @return  Returns number of bytes consumed from the TYPE_FIL element.
+ */
+int AAC_RENAME(ff_sbr_decode_extension)(SpectralBandReplication *sbr,
+                                        GetBitContext *gb, int crc,
+                                        int cnt, int id_aac, int fl960,
+                                        int ps_allowed, int *ps_found);
+
+/**
+ * Apply one SBR element in place. L and R need room for 2048 samples and
+ * the alignment of an output of fdsp->vector_fmul(); R is also written for
+ * a single channel if ps is set. downsampled is 0 or 1.
+ */
+#if USE_FIXED
+void AAC_RENAME(ff_sbr_apply)(SpectralBandReplication *sbr, AVFixedDSPContext *fdsp,
+#else
+void AAC_RENAME(ff_sbr_apply)(SpectralBandReplication *sbr, AVFloatDSPContext *fdsp,
+#endif /* USE_FIXED */
+                              int id_aac, int fl960, int downsampled, int ps,
+                              INTFLOAT *L, INTFLOAT *R);
+FF_VISIBILITY_POP_HIDDEN
 
 #endif /* AVCODEC_SBR_H */

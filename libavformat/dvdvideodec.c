@@ -168,7 +168,6 @@ typedef struct DVDVideoDemuxContext {
     int                         nb_angles;          /* number of angles in the current title */
     int                         play_started;       /* signal that playback has started */
     DVDVideoPlaybackState       play_state;         /* the active playback state */
-    int64_t                     *prev_pts;          /* track the previous PTS emitted per stream */
     int64_t                     pts_offset;         /* PTS discontinuity offset (ex. VOB change) */
     int                         seek_warned;        /* signal that we warned about seeking limits */
     int                         subdemux_reset;     /* signal that subdemuxer should be reset */
@@ -250,6 +249,13 @@ static int dvdvideo_ifo_open(AVFormatContext *s)
             av_log(s, AV_LOG_ERROR, "Unable to open IFO structure for VTS %d\n", c->opt_menu_vts);
 
             return AVERROR_EXTERNAL;
+        }
+
+        if ((!c->opt_menu_vts && c->vmg_ifo->vmgi_mat->nr_of_vmgm_audio_streams > 8) ||
+            ( c->opt_menu_vts && c->vts_ifo->vtsi_mat->nr_of_vtsm_audio_streams > 8)) {
+            av_log(s, AV_LOG_ERROR, "Menu has invalid headers (too many audio streams)\n");
+
+            return AVERROR_INVALIDDATA;
         }
 
         return 0;
@@ -371,7 +377,7 @@ static int dvdvideo_menu_open(AVFormatContext *s, DVDVideoPlaybackState *state)
     state->celln_start   = state->pgc->program_map[state->entry_pgn - 1];
     state->celln_end     = state->pgc->nr_of_cells;
     state->celln         = state->celln_start;
-    if (state->celln_start > state->pgc->nr_of_cells) {
+    if (state->celln_start < 1 || state->celln_start > state->pgc->nr_of_cells) {
         av_log(s, AV_LOG_ERROR, "Invalid PGC structure: program map points to unknown cell\n");
 
         return AVERROR_INVALIDDATA;
@@ -416,7 +422,7 @@ static int dvdvideo_menu_next_ps_block(AVFormatContext *s, DVDVideoPlaybackState
     /* we were at the end of a vobu, so now go to the next one or EOF */
     if (!state->vobu_remaining && state->in_pgc) {
         if (state->vobu_next == SRI_END_OF_CELL) {
-            if (state->celln == state->celln_end && state->sector_offset > state->sector_end)
+            if (state->celln >= state->pgc->nr_of_cells)
                 return AVERROR_EOF;
 
             state->celln++;
@@ -1313,8 +1319,10 @@ static int dvdvideo_subp_stream_analyze(AVFormatContext *s, uint32_t offset, sub
 
     entry->startcode = 0x20 + (offset & 0x1F);
 
-    if (subp_attr.lang_extension == 9)
+    if (subp_attr.code_extension == 9)
         entry->disposition |= AV_DISPOSITION_FORCED;
+    if (subp_attr.code_extension >= 13 && subp_attr.code_extension <= 15)
+        entry->disposition |= AV_DISPOSITION_COMMENT;
 
     memcpy(&entry->clut, c->play_state.pgc->palette, FF_DVDCLUT_CLUT_SIZE);
 
@@ -1580,7 +1588,7 @@ static int dvdvideo_read_header(AVFormatContext *s)
             (ret = dvdvideo_subdemux_open(s)) < 0)
         return ret;
 
-        goto end_ready;
+        return 0;
     }
 
     if (c->opt_pgc && (c->opt_chapter_start > 1 || c->opt_chapter_end > 0 || c->opt_preindex)) {
@@ -1616,14 +1624,6 @@ static int dvdvideo_read_header(AVFormatContext *s)
         (ret = dvdvideo_subp_stream_add_all(s)) < 0                                        ||
         (ret = dvdvideo_subdemux_open(s)) < 0)
         return ret;
-
-end_ready:
-    c->prev_pts = av_malloc(s->nb_streams * sizeof(int64_t));
-    if (!c->prev_pts)
-        return AVERROR(ENOMEM);
-
-    for (int i = 0; i < s->nb_streams; i++)
-        c->prev_pts[i] = AV_NOPTS_VALUE;
 
     return 0;
 }
@@ -1685,12 +1685,9 @@ static int dvdvideo_read_packet(AVFormatContext *s, AVPacket *pkt)
     if (pkt->pts < 0)
         goto discard;
 
-    /* clean up after DVD muxers which end seamless PGs on duplicate or partial AC3 samples */
+    /* clean up after DVD muxers which end seamless PGs on partial AC3 samples */
     if (st_subdemux->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
         st_subdemux->codecpar->codec_id == AV_CODEC_ID_AC3) {
-
-        if (pkt->pts <= c->prev_pts[pkt->stream_index])
-            goto discard;
 
         ret = av_ac3_parse_header(pkt->buf->data, pkt->size,
                                   &ac3_bitstream_id, &ac3_frame_size);
@@ -1704,17 +1701,12 @@ static int dvdvideo_read_packet(AVFormatContext *s, AVPacket *pkt)
                             pkt->stream_index, pkt->pts, pkt->dts,
                             c->pts_offset, c->first_pts);
 
-    c->prev_pts[pkt->stream_index] = pkt->pts;
-
     return 0;
 
 discard:
     av_log(s, st_mapped ? AV_LOG_VERBOSE : AV_LOG_DEBUG,
            "Discarding frame @ st=%d pts=%" PRId64 " dts=%" PRId64 " is_key=%d st_mapped=%d\n",
            st_mapped ? pkt->stream_index : -1, pkt->pts, pkt->dts, is_key, st_mapped);
-
-    if (st_mapped)
-        c->prev_pts[pkt->stream_index] = pkt->pts;
 
     return FFERROR_REDO;
 }
@@ -1731,9 +1723,6 @@ static int dvdvideo_close(AVFormatContext *s)
         dvdvideo_play_close(s, &c->play_state);
 
     dvdvideo_ifo_close(s);
-
-    if (c->prev_pts)
-        av_freep(&c->prev_pts);
 
     return 0;
 }

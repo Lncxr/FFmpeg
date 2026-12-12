@@ -152,7 +152,10 @@ static int eightsvx_decode_frame(AVCodecContext *avctx, AVFrame *frame,
 
     *got_frame_ptr = 1;
 
-    return ((avctx->frame_num == 0) * hdr_size + buf_size) * channels;
+    /* The last chunk also consumes an odd trailing byte. */
+    if (esc->data_idx == esc->data_size)
+        return avpkt->size;
+    return (buf_size + (esc->data_idx == buf_size ? hdr_size : 0)) * channels;
 }
 
 static av_cold int eightsvx_decode_init(AVCodecContext *avctx)
@@ -198,7 +201,6 @@ const FFCodec ff_eightsvx_fib_decoder = {
   FF_CODEC_DECODE_CB(eightsvx_decode_frame),
   .close          = eightsvx_decode_close,
   .p.capabilities = AV_CODEC_CAP_DR1,
-    CODEC_SAMPLEFMTS(AV_SAMPLE_FMT_U8P),
 };
 #endif
 #if CONFIG_EIGHTSVX_EXP_DECODER
@@ -212,6 +214,5 @@ const FFCodec ff_eightsvx_exp_decoder = {
   FF_CODEC_DECODE_CB(eightsvx_decode_frame),
   .close          = eightsvx_decode_close,
   .p.capabilities = AV_CODEC_CAP_DR1,
-    CODEC_SAMPLEFMTS(AV_SAMPLE_FMT_U8P),
 };
 #endif

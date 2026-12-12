@@ -36,25 +36,28 @@
 #include "libavutil/opt.h"
 #include "libavutil/pixdesc.h"
 #include "libavutil/stereo3d.h"
+#include "libavutil/tdrdi.h"
 #include "libavutil/timecode.h"
+#include "libavutil/refstruct.h"
 
-#include "aom_film_grain.h"
-#include "bswapdsp.h"
-#include "cabac_functions.h"
-#include "codec_internal.h"
-#include "decode.h"
-#include "golomb.h"
+#include "libavcodec/aom_film_grain.h"
+#include "libavcodec/bswapdsp.h"
+#include "libavcodec/cabac_functions.h"
+#include "libavcodec/codec_internal.h"
+#include "libavcodec/decode.h"
+#include "libavcodec/golomb.h"
+#include "libavcodec/h274.h"
+#include "libavcodec/hwaccel_internal.h"
+#include "libavcodec/hwconfig.h"
+#include "libavcodec/internal.h"
+#include "libavcodec/profiles.h"
+#include "libavcodec/progressframe.h"
+#include "libavcodec/thread.h"
+#include "libavcodec/threadprogress.h"
+
 #include "hevc.h"
 #include "parse.h"
 #include "hevcdec.h"
-#include "hwaccel_internal.h"
-#include "hwconfig.h"
-#include "internal.h"
-#include "profiles.h"
-#include "progressframe.h"
-#include "libavutil/refstruct.h"
-#include "thread.h"
-#include "threadprogress.h"
 
 static const uint8_t hevc_pel_weight[65] = { [2] = 0, [4] = 1, [6] = 2, [8] = 3, [12] = 4, [16] = 5, [24] = 6, [32] = 7, [48] = 8, [64] = 9 };
 
@@ -151,10 +154,10 @@ static int pic_arrays_init(HEVCLayerContext *l, const HEVCSPS *sps)
             int w = sps->width >> sps->hshift[c_idx];
             int h = sps->height >> sps->vshift[c_idx];
             l->sao_pixel_buffer_h[c_idx] =
-                av_malloc((w * 2 * sps->ctb_height) <<
+                av_mallocz((w * 2 * sps->ctb_height) <<
                           sps->pixel_shift);
             l->sao_pixel_buffer_v[c_idx] =
-                av_malloc((h * 2 * sps->ctb_width) <<
+                av_mallocz((h * 2 * sps->ctb_width) <<
                           sps->pixel_shift);
             if (!l->sao_pixel_buffer_h[c_idx] ||
                 !l->sao_pixel_buffer_v[c_idx])
@@ -182,7 +185,7 @@ static int pred_weight_table(SliceHeader *sh, void *logctx,
         av_log(logctx, AV_LOG_ERROR, "luma_log2_weight_denom %d is invalid\n", luma_log2_weight_denom);
         return AVERROR_INVALIDDATA;
     }
-    sh->luma_log2_weight_denom = av_clip_uintp2(luma_log2_weight_denom, 3);
+    sh->luma_log2_weight_denom = luma_log2_weight_denom;
     if (sps->chroma_format_idc != 0) {
         int64_t chroma_log2_weight_denom = luma_log2_weight_denom + (int64_t)get_se_golomb(gb);
         if (chroma_log2_weight_denom < 0 || chroma_log2_weight_denom > 7) {
@@ -386,26 +389,11 @@ static int export_stream_params_from_sei(HEVCContext *s)
 {
     AVCodecContext *avctx = s->avctx;
 
-#if FF_API_CODEC_PROPS
-FF_DISABLE_DEPRECATION_WARNINGS
-    if (s->sei.common.a53_caption.buf_ref)
-        s->avctx->properties |= FF_CODEC_PROPERTY_CLOSED_CAPTIONS;
-FF_ENABLE_DEPRECATION_WARNINGS
-#endif
-
     if (s->sei.common.alternative_transfer.present &&
         av_color_transfer_name(s->sei.common.alternative_transfer.preferred_transfer_characteristics) &&
         s->sei.common.alternative_transfer.preferred_transfer_characteristics != AVCOL_TRC_UNSPECIFIED) {
         avctx->color_trc = s->sei.common.alternative_transfer.preferred_transfer_characteristics;
     }
-
-#if FF_API_CODEC_PROPS
-FF_DISABLE_DEPRECATION_WARNINGS
-    if ((s->sei.common.film_grain_characteristics && s->sei.common.film_grain_characteristics->present) ||
-        s->sei.common.aom_film_grain.enable)
-        avctx->properties |= FF_CODEC_PROPERTY_FILM_GRAIN;
-FF_ENABLE_DEPRECATION_WARNINGS
-#endif
 
     return 0;
 }
@@ -468,28 +456,16 @@ int ff_hevc_is_alpha_video(const HEVCContext *s)
     return ret;
 }
 
-static int setup_multilayer(HEVCContext *s, const HEVCVPS *vps)
+int ff_hevc_requested_layers(const HEVCContext *s, const HEVCVPS *vps,
+                             unsigned *active_output)
 {
     unsigned layers_active_output = 0, highest_layer;
 
-    s->layers_active_output = 1;
-    s->layers_active_decode = 1;
-
-    if (ff_hevc_is_alpha_video(s)) {
-        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(s->avctx->pix_fmt);
-
-        if (!(desc->flags & AV_PIX_FMT_FLAG_ALPHA))
-            return 0;
-
-        s->layers_active_decode = (1 << vps->nb_layers) - 1;
-        s->layers_active_output = 1;
-
-        return 0;
-    }
-
     // nothing requested - decode base layer only
-    if (!s->nb_view_ids)
-        return 0;
+    if (!s->nb_view_ids) {
+        *active_output = 1;
+        return 1;
+    }
 
     if (s->nb_view_ids == 1 && s->view_ids[0] == -1) {
         layers_active_output = (1 << vps->nb_layers) - 1;
@@ -531,11 +507,40 @@ static int setup_multilayer(HEVCContext *s, const HEVCVPS *vps)
         return AVERROR(EINVAL);
     }
 
+    *active_output = layers_active_output;
+
     /* Assume a higher layer depends on all the lower ones.
      * This is enforced in VPS parsing currently, this logic will need
      * to be changed if we want to support more complex dependency structures.
      */
-    s->layers_active_decode = (1 << (highest_layer + 1)) - 1;
+    return highest_layer + 1;
+}
+
+static int setup_multilayer(HEVCContext *s, const HEVCVPS *vps)
+{
+    unsigned layers_active_output;
+    int nb_decode_layers;
+
+    s->layers_active_output = 1;
+    s->layers_active_decode = 1;
+
+    if (ff_hevc_is_alpha_video(s)) {
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(s->avctx->pix_fmt);
+
+        if (!(desc->flags & AV_PIX_FMT_FLAG_ALPHA))
+            return 0;
+
+        s->layers_active_decode = (1 << vps->nb_layers) - 1;
+        s->layers_active_output = 1;
+
+        return 0;
+    }
+
+    nb_decode_layers = ff_hevc_requested_layers(s, vps, &layers_active_output);
+    if (nb_decode_layers < 0)
+        return nb_decode_layers;
+
+    s->layers_active_decode = (1 << nb_decode_layers) - 1;
     s->layers_active_output = layers_active_output;
 
     av_log(s->avctx, AV_LOG_DEBUG, "decode/output layers: %x/%x\n",
@@ -578,6 +583,7 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
                      CONFIG_HEVC_D3D11VA_HWACCEL * 2 + \
                      CONFIG_HEVC_D3D12VA_HWACCEL + \
                      CONFIG_HEVC_NVDEC_HWACCEL + \
+                     CONFIG_HEVC_NVDEC_CUARRAY_HWACCEL + \
                      CONFIG_HEVC_VAAPI_HWACCEL + \
                      CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL + \
                      CONFIG_HEVC_VDPAU_HWACCEL + \
@@ -610,6 +616,9 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
 #endif
 #if CONFIG_HEVC_NVDEC_HWACCEL
         *fmt++ = AV_PIX_FMT_CUDA;
+#endif
+#if CONFIG_HEVC_NVDEC_CUARRAY_HWACCEL
+        *fmt++ = AV_PIX_FMT_CUARRAY;
 #endif
 #if CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL
         *fmt++ = AV_PIX_FMT_VIDEOTOOLBOX;
@@ -644,6 +653,9 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
 #if CONFIG_HEVC_NVDEC_HWACCEL
         *fmt++ = AV_PIX_FMT_CUDA;
 #endif
+#if CONFIG_HEVC_NVDEC_CUARRAY_HWACCEL
+        *fmt++ = AV_PIX_FMT_CUARRAY;
+#endif
         break;
     case AV_PIX_FMT_YUV444P:
 #if CONFIG_HEVC_VAAPI_HWACCEL
@@ -654,6 +666,9 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
 #endif
 #if CONFIG_HEVC_NVDEC_HWACCEL
         *fmt++ = AV_PIX_FMT_CUDA;
+#endif
+#if CONFIG_HEVC_NVDEC_CUARRAY_HWACCEL
+        *fmt++ = AV_PIX_FMT_CUARRAY;
 #endif
 #if CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL
         *fmt++ = AV_PIX_FMT_VIDEOTOOLBOX;
@@ -676,12 +691,15 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
 #if CONFIG_HEVC_NVDEC_HWACCEL
         *fmt++ = AV_PIX_FMT_CUDA;
 #endif
+#if CONFIG_HEVC_NVDEC_CUARRAY_HWACCEL
+        *fmt++ = AV_PIX_FMT_CUARRAY;
+#endif
         break;
     case AV_PIX_FMT_YUV444P10:
 #if CONFIG_HEVC_VIDEOTOOLBOX_HWACCEL
         *fmt++ = AV_PIX_FMT_VIDEOTOOLBOX;
 #endif
-    /* NOTE: fallthrough */
+        av_fallthrough;
     case AV_PIX_FMT_YUV420P12:
     case AV_PIX_FMT_YUV444P12:
 #if CONFIG_HEVC_VAAPI_HWACCEL
@@ -696,6 +714,9 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
 #if CONFIG_HEVC_NVDEC_HWACCEL
         *fmt++ = AV_PIX_FMT_CUDA;
 #endif
+#if CONFIG_HEVC_NVDEC_CUARRAY_HWACCEL
+        *fmt++ = AV_PIX_FMT_CUARRAY;
+#endif
         break;
     case AV_PIX_FMT_YUV422P12:
 #if CONFIG_HEVC_VAAPI_HWACCEL
@@ -706,6 +727,9 @@ static enum AVPixelFormat get_format(HEVCContext *s, const HEVCSPS *sps)
 #endif
 #if CONFIG_HEVC_NVDEC_HWACCEL
         *fmt++ = AV_PIX_FMT_CUDA;
+#endif
+#if CONFIG_HEVC_NVDEC_CUARRAY_HWACCEL
+        *fmt++ = AV_PIX_FMT_CUARRAY;
 #endif
         break;
     }
@@ -740,7 +764,6 @@ static int set_sps(HEVCContext *s, HEVCLayerContext *l, const HEVCSPS *sps)
 
     pic_arrays_free(l);
     av_refstruct_unref(&l->sps);
-    av_refstruct_unref(&s->vps);
 
     if (!sps)
         return 0;
@@ -748,6 +771,8 @@ static int set_sps(HEVCContext *s, HEVCLayerContext *l, const HEVCSPS *sps)
     ret = pic_arrays_init(l, sps);
     if (ret < 0)
         goto fail;
+
+    av_refstruct_unref(&s->vps);
 
     ff_hevc_pred_init(&s->hpc,     sps->bit_depth);
     ff_hevc_dsp_init (&s->hevcdsp, sps->bit_depth);
@@ -769,8 +794,8 @@ static int hls_slice_header(SliceHeader *sh, const HEVCContext *s, GetBitContext
     const HEVCPPS *pps;
     const HEVCSPS *sps;
     const HEVCVPS *vps;
-    unsigned pps_id, layer_idx;
-    int i, ret;
+    unsigned pps_id;
+    int i, ret, layer_idx;
 
     // Coded parameters
     sh->first_slice_in_pic_flag = get_bits1(gb);
@@ -794,6 +819,10 @@ static int hls_slice_header(SliceHeader *sh, const HEVCContext *s, GetBitContext
     sps = pps->sps;
     vps = sps->vps;
     layer_idx = vps->layer_idx[s->nuh_layer_id];
+    if (layer_idx < 0) {
+        av_log(s->avctx, AV_LOG_ERROR, "Layer %d is not in the VPS\n", s->nuh_layer_id);
+        return AVERROR_INVALIDDATA;
+    }
 
     if (s->nal_unit_type == HEVC_NAL_CRA_NUT && s->last_eos == 1)
         sh->no_output_of_prior_pics_flag = 1;
@@ -915,6 +944,7 @@ static int hls_slice_header(SliceHeader *sh, const HEVCContext *s, GetBitContext
             sh->short_term_ref_pic_set_size     = 0;
             sh->short_term_rps                  = NULL;
             sh->long_term_ref_pic_set_size      = 0;
+            sh->long_term_rps.nb_refs           = 0;
             sh->slice_temporal_mvp_enabled_flag = 0;
         }
 
@@ -1016,7 +1046,7 @@ static int hls_slice_header(SliceHeader *sh, const HEVCContext *s, GetBitContext
 
             if ((pps->weighted_pred_flag   && sh->slice_type == HEVC_SLICE_P) ||
                 (pps->weighted_bipred_flag && sh->slice_type == HEVC_SLICE_B)) {
-                int ret = pred_weight_table(sh, s->avctx, sps, gb);
+                ret = pred_weight_table(sh, s->avctx, sps, gb);
                 if (ret < 0)
                     return ret;
             }
@@ -1207,14 +1237,13 @@ static void hls_sao_param(HEVCLocalContext *lc, const HEVCLayerContext *l,
                           const HEVCPPS *pps, const HEVCSPS *sps,
                           int rx, int ry)
 {
-    const HEVCContext *const s = lc->parent;
     int sao_merge_left_flag = 0;
     int sao_merge_up_flag   = 0;
     SAOParams *sao          = &CTB(l->sao, rx, ry);
     int c_idx, i;
 
-    if (s->sh.slice_sample_adaptive_offset_flag[0] ||
-        s->sh.slice_sample_adaptive_offset_flag[1]) {
+    if (lc->sh->slice_sample_adaptive_offset_flag[0] ||
+        lc->sh->slice_sample_adaptive_offset_flag[1]) {
         if (rx > 0) {
             if (lc->ctb_left_flag)
                 sao_merge_left_flag = ff_hevc_sao_merge_flag_decode(lc);
@@ -1229,7 +1258,7 @@ static void hls_sao_param(HEVCLocalContext *lc, const HEVCLayerContext *l,
         int log2_sao_offset_scale = c_idx == 0 ? pps->log2_sao_offset_scale_luma :
                                                  pps->log2_sao_offset_scale_chroma;
 
-        if (!s->sh.slice_sample_adaptive_offset_flag[c_idx]) {
+        if (!lc->sh->slice_sample_adaptive_offset_flag[c_idx]) {
             sao->type_idx[c_idx] = SAO_NOT_APPLIED;
             continue;
         }
@@ -1343,7 +1372,7 @@ static int hls_transform_unit(HEVCLocalContext *lc,
             ff_hevc_set_qPy(lc, l, pps, cb_xBase, cb_yBase, log2_cb_size);
         }
 
-        if (s->sh.cu_chroma_qp_offset_enabled_flag && cbf_chroma &&
+        if (lc->sh->cu_chroma_qp_offset_enabled_flag && cbf_chroma &&
             !lc->cu.cu_transquant_bypass_flag  &&  !lc->tu.is_cu_chroma_qp_offset_coded) {
             int cu_chroma_qp_offset_flag = ff_hevc_cu_chroma_qp_offset_flag(lc);
             if (cu_chroma_qp_offset_flag) {
@@ -1353,11 +1382,11 @@ static int hls_transform_unit(HEVCLocalContext *lc,
                     av_log(s->avctx, AV_LOG_ERROR,
                         "cu_chroma_qp_offset_idx not yet tested.\n");
                 }
-                lc->tu.cu_qp_offset_cb = pps->cb_qp_offset_list[cu_chroma_qp_offset_idx];
-                lc->tu.cu_qp_offset_cr = pps->cr_qp_offset_list[cu_chroma_qp_offset_idx];
+                lc->sub.cu_qp_offset_cb = pps->cb_qp_offset_list[cu_chroma_qp_offset_idx];
+                lc->sub.cu_qp_offset_cr = pps->cr_qp_offset_list[cu_chroma_qp_offset_idx];
             } else {
-                lc->tu.cu_qp_offset_cb = 0;
-                lc->tu.cu_qp_offset_cr = 0;
+                lc->sub.cu_qp_offset_cb = 0;
+                lc->sub.cu_qp_offset_cr = 0;
             }
             lc->tu.is_cu_chroma_qp_offset_coded = 1;
         }
@@ -1532,7 +1561,6 @@ static int hls_transform_tree(HEVCLocalContext *lc,
                               int trafo_depth, int blk_idx,
                               const int *base_cbf_cb, const int *base_cbf_cr)
 {
-    const HEVCContext *const s = lc->parent;
     uint8_t split_transform_flag;
     int cbf_cb[2];
     int cbf_cr[2];
@@ -1641,7 +1669,7 @@ do {                                                                            
                     l->cbf_luma[y_tu * min_tu_width + x_tu] = 1;
                 }
         }
-        if (!s->sh.disable_deblocking_filter_flag) {
+        if (!lc->sh->disable_deblocking_filter_flag) {
             ff_hevc_deblocking_boundary_strengths(lc, l, pps, x0, y0, log2_trafo_size);
             if (pps->transquant_bypass_enable_flag &&
                 lc->cu.cu_transquant_bypass_flag)
@@ -1659,28 +1687,29 @@ static int hls_pcm_sample(HEVCLocalContext *lc, const HEVCLayerContext *l,
     GetBitContext gb;
     int cb_size   = 1 << log2_cb_size;
     ptrdiff_t stride0 = s->cur_frame->f->linesize[0];
-    ptrdiff_t stride1 = s->cur_frame->f->linesize[1];
-    ptrdiff_t stride2 = s->cur_frame->f->linesize[2];
     uint8_t *dst0 = &s->cur_frame->f->data[0][y0 * stride0 + (x0 << sps->pixel_shift)];
-    uint8_t *dst1 = &s->cur_frame->f->data[1][(y0 >> sps->vshift[1]) * stride1 + ((x0 >> sps->hshift[1]) << sps->pixel_shift)];
-    uint8_t *dst2 = &s->cur_frame->f->data[2][(y0 >> sps->vshift[2]) * stride2 + ((x0 >> sps->hshift[2]) << sps->pixel_shift)];
 
-    int length         = cb_size * cb_size * sps->pcm.bit_depth +
+    int length         = cb_size * cb_size * sps->pcm.bit_depth + (sps->chroma_format_idc != 0 ?
                          (((cb_size >> sps->hshift[1]) * (cb_size >> sps->vshift[1])) +
                           ((cb_size >> sps->hshift[2]) * (cb_size >> sps->vshift[2]))) *
-                          sps->pcm.bit_depth_chroma;
-    const uint8_t *pcm = skip_bytes(&lc->cc, (length + 7) >> 3);
+                          sps->pcm.bit_depth_chroma : 0);
+    const uint8_t *pcm = skip_bytes(&lc->sub.cc, (length + 7) >> 3);
     int ret;
 
-    if (!s->sh.disable_deblocking_filter_flag)
+    if (!lc->sh->disable_deblocking_filter_flag)
         ff_hevc_deblocking_boundary_strengths(lc, l, pps, x0, y0, log2_cb_size);
 
     ret = init_get_bits(&gb, pcm, length);
     if (ret < 0)
         return ret;
 
-    s->hevcdsp.put_pcm(dst0, stride0, cb_size, cb_size,     &gb, sps->pcm.bit_depth);
+    s->hevcdsp.put_pcm(dst0, stride0, cb_size, cb_size, &gb, sps->pcm.bit_depth);
     if (sps->chroma_format_idc) {
+        ptrdiff_t stride1 = s->cur_frame->f->linesize[1];
+        ptrdiff_t stride2 = s->cur_frame->f->linesize[2];
+        uint8_t *dst1 = &s->cur_frame->f->data[1][(y0 >> sps->vshift[1]) * stride1 + ((x0 >> sps->hshift[1]) << sps->pixel_shift)];
+        uint8_t *dst2 = &s->cur_frame->f->data[2][(y0 >> sps->vshift[2]) * stride2 + ((x0 >> sps->hshift[2]) << sps->pixel_shift)];
+
         s->hevcdsp.put_pcm(dst1, stride1,
                            cb_size >> sps->hshift[1],
                            cb_size >> sps->vshift[1],
@@ -1723,8 +1752,8 @@ static void luma_mc_uni(HEVCLocalContext *lc,
     int pic_height       = sps->height;
     int mx               = mv->x & 3;
     int my               = mv->y & 3;
-    int weight_flag      = (s->sh.slice_type == HEVC_SLICE_P && pps->weighted_pred_flag) ||
-                           (s->sh.slice_type == HEVC_SLICE_B && pps->weighted_bipred_flag);
+    int weight_flag      = (lc->sh->slice_type == HEVC_SLICE_P && pps->weighted_pred_flag) ||
+                           (lc->sh->slice_type == HEVC_SLICE_B && pps->weighted_bipred_flag);
     int idx              = hevc_pel_weight[block_w];
 
     x_off += mv->x >> 2;
@@ -1754,7 +1783,7 @@ static void luma_mc_uni(HEVCLocalContext *lc,
                                                       block_h, mx, my, block_w);
     else
         s->hevcdsp.put_hevc_qpel_uni_w[idx][!!my][!!mx](dst, dststride, src, srcstride,
-                                                        block_h, s->sh.luma_log2_weight_denom,
+                                                        block_h, lc->sh->luma_log2_weight_denom,
                                                         luma_weight, luma_offset, mx, my, block_w);
 }
 
@@ -1790,8 +1819,8 @@ static void luma_mc_bi(HEVCLocalContext *lc,
     int my0              = mv0->y & 3;
     int mx1              = mv1->x & 3;
     int my1              = mv1->y & 3;
-    int weight_flag      = (s->sh.slice_type == HEVC_SLICE_P && pps->weighted_pred_flag) ||
-                           (s->sh.slice_type == HEVC_SLICE_B && pps->weighted_bipred_flag);
+    int weight_flag      = (lc->sh->slice_type == HEVC_SLICE_P && pps->weighted_pred_flag) ||
+                           (lc->sh->slice_type == HEVC_SLICE_B && pps->weighted_bipred_flag);
     int x_off0           = x_off + (mv0->x >> 2);
     int y_off0           = y_off + (mv0->y >> 2);
     int x_off1           = x_off + (mv1->x >> 2);
@@ -1842,11 +1871,11 @@ static void luma_mc_bi(HEVCLocalContext *lc,
                                                        block_h, mx1, my1, block_w);
     else
         s->hevcdsp.put_hevc_qpel_bi_w[idx][!!my1][!!mx1](dst, dststride, src1, src1stride, lc->tmp,
-                                                         block_h, s->sh.luma_log2_weight_denom,
-                                                         s->sh.luma_weight_l0[current_mv->ref_idx[0]],
-                                                         s->sh.luma_weight_l1[current_mv->ref_idx[1]],
-                                                         s->sh.luma_offset_l0[current_mv->ref_idx[0]],
-                                                         s->sh.luma_offset_l1[current_mv->ref_idx[1]],
+                                                         block_h, lc->sh->luma_log2_weight_denom,
+                                                         lc->sh->luma_weight_l0[current_mv->ref_idx[0]],
+                                                         lc->sh->luma_weight_l1[current_mv->ref_idx[1]],
+                                                         lc->sh->luma_offset_l0[current_mv->ref_idx[0]] +
+                                                         lc->sh->luma_offset_l1[current_mv->ref_idx[1]],
                                                          mx1, my1, block_w);
 
 }
@@ -1879,8 +1908,8 @@ static void chroma_mc_uni(HEVCLocalContext *lc,
     int pic_width        = sps->width >> sps->hshift[1];
     int pic_height       = sps->height >> sps->vshift[1];
     const Mv *mv         = &current_mv->mv[reflist];
-    int weight_flag      = (s->sh.slice_type == HEVC_SLICE_P && pps->weighted_pred_flag) ||
-                           (s->sh.slice_type == HEVC_SLICE_B && pps->weighted_bipred_flag);
+    int weight_flag      = (lc->sh->slice_type == HEVC_SLICE_P && pps->weighted_pred_flag) ||
+                           (lc->sh->slice_type == HEVC_SLICE_B && pps->weighted_bipred_flag);
     int idx              = hevc_pel_weight[block_w];
     int hshift           = sps->hshift[1];
     int vshift           = sps->vshift[1];
@@ -1917,7 +1946,7 @@ static void chroma_mc_uni(HEVCLocalContext *lc,
                                                   block_h, _mx, _my, block_w);
     else
         s->hevcdsp.put_hevc_epel_uni_w[idx][!!my][!!mx](dst0, dststride, src0, srcstride,
-                                                        block_h, s->sh.chroma_log2_weight_denom,
+                                                        block_h, lc->sh->chroma_log2_weight_denom,
                                                         chroma_weight, chroma_offset, _mx, _my, block_w);
 }
 
@@ -1949,8 +1978,8 @@ static void chroma_mc_bi(HEVCLocalContext *lc,
     const uint8_t *src2  = ref1->data[cidx+1];
     ptrdiff_t src1stride = ref0->linesize[cidx+1];
     ptrdiff_t src2stride = ref1->linesize[cidx+1];
-    int weight_flag      = (s->sh.slice_type == HEVC_SLICE_P && pps->weighted_pred_flag) ||
-                           (s->sh.slice_type == HEVC_SLICE_B && pps->weighted_bipred_flag);
+    int weight_flag      = (lc->sh->slice_type == HEVC_SLICE_P && pps->weighted_pred_flag) ||
+                           (lc->sh->slice_type == HEVC_SLICE_B && pps->weighted_bipred_flag);
     int pic_width        = sps->width >> sps->hshift[1];
     int pic_height       = sps->height >> sps->vshift[1];
     const Mv *const mv0  = &current_mv->mv[0];
@@ -2023,11 +2052,11 @@ static void chroma_mc_bi(HEVCLocalContext *lc,
         s->hevcdsp.put_hevc_epel_bi_w[idx][!!my1][!!mx1](dst0, s->cur_frame->f->linesize[cidx+1],
                                                          src2, src2stride, lc->tmp,
                                                          block_h,
-                                                         s->sh.chroma_log2_weight_denom,
-                                                         s->sh.chroma_weight_l0[current_mv->ref_idx[0]][cidx],
-                                                         s->sh.chroma_weight_l1[current_mv->ref_idx[1]][cidx],
-                                                         s->sh.chroma_offset_l0[current_mv->ref_idx[0]][cidx],
-                                                         s->sh.chroma_offset_l1[current_mv->ref_idx[1]][cidx],
+                                                         lc->sh->chroma_log2_weight_denom,
+                                                         lc->sh->chroma_weight_l0[current_mv->ref_idx[0]][cidx],
+                                                         lc->sh->chroma_weight_l1[current_mv->ref_idx[1]][cidx],
+                                                         lc->sh->chroma_offset_l0[current_mv->ref_idx[0]][cidx] +
+                                                         lc->sh->chroma_offset_l1[current_mv->ref_idx[1]][cidx],
                                                          _mx1, _my1, block_w);
 }
 
@@ -2047,18 +2076,17 @@ static void hevc_luma_mv_mvp_mode(HEVCLocalContext *lc,
                                   int nPbH, int log2_cb_size, int part_idx,
                                   int merge_idx, MvField *mv)
 {
-    const HEVCContext *const s = lc->parent;
     enum InterPredIdc inter_pred_idc = PRED_L0;
     int mvp_flag;
 
     ff_hevc_set_neighbour_available(lc, x0, y0, nPbW, nPbH, sps->log2_ctb_size);
     mv->pred_flag = 0;
-    if (s->sh.slice_type == HEVC_SLICE_B)
+    if (lc->sh->slice_type == HEVC_SLICE_B)
         inter_pred_idc = ff_hevc_inter_pred_idc_decode(lc, nPbW, nPbH);
 
     if (inter_pred_idc != PRED_L1) {
-        if (s->sh.nb_refs[L0])
-            mv->ref_idx[0]= ff_hevc_ref_idx_lx_decode(lc, s->sh.nb_refs[L0]);
+        if (lc->sh->nb_refs[L0])
+            mv->ref_idx[0]= ff_hevc_ref_idx_lx_decode(lc, lc->sh->nb_refs[L0]);
 
         mv->pred_flag = PF_L0;
         ff_hevc_hls_mvd_coding(lc, x0, y0, 0);
@@ -2070,10 +2098,10 @@ static void hevc_luma_mv_mvp_mode(HEVCLocalContext *lc,
     }
 
     if (inter_pred_idc != PRED_L0) {
-        if (s->sh.nb_refs[L1])
-            mv->ref_idx[1]= ff_hevc_ref_idx_lx_decode(lc, s->sh.nb_refs[L1]);
+        if (lc->sh->nb_refs[L1])
+            mv->ref_idx[1]= ff_hevc_ref_idx_lx_decode(lc, lc->sh->nb_refs[L1]);
 
-        if (s->sh.mvd_l1_zero_flag == 1 && inter_pred_idc == PRED_BI) {
+        if (lc->sh->mvd_l1_zero_flag == 1 && inter_pred_idc == PRED_BI) {
             AV_ZERO32(&lc->pu.mvd);
         } else {
             ff_hevc_hls_mvd_coding(lc, x0, y0, 1);
@@ -2095,7 +2123,7 @@ static void hls_prediction_unit(HEVCLocalContext *lc,
                                 int log2_cb_size, int partIdx, int idx)
 {
 #define POS(c_idx, x, y)                                                          \
-    &s->cur_frame->f->data[c_idx] ?                                               \
+    s->cur_frame->f->data[c_idx] ?                                                \
     &s->cur_frame->f->data[c_idx][((y) >> sps->vshift[c_idx]) * linesize[c_idx] + \
                            (((x) >> sps->hshift[c_idx]) << sps->pixel_shift)] : NULL
     const HEVCContext *const s = lc->parent;
@@ -2105,7 +2133,7 @@ static void hls_prediction_unit(HEVCLocalContext *lc,
     int min_pu_width = sps->min_pu_width;
 
     MvField *tab_mvf = s->cur_frame->tab_mvf;
-    const RefPicList *refPicList = s->cur_frame->refPicList;
+    const RefPicList *refPicList = lc->rpl;
     const HEVCFrame *ref0 = NULL, *ref1 = NULL;
     const int *linesize = s->cur_frame->f->linesize;
     uint8_t *dst0 = s->cur_frame->f->data[0] + y0 * linesize[0] + (x0 << sps->pixel_shift);
@@ -2124,7 +2152,7 @@ static void hls_prediction_unit(HEVCLocalContext *lc,
         lc->pu.merge_flag = ff_hevc_merge_flag_decode(lc);
 
     if (skip_flag || lc->pu.merge_flag) {
-        if (s->sh.max_num_merge_cand > 1)
+        if (lc->sh->max_num_merge_cand > 1)
             merge_idx = ff_hevc_merge_idx_decode(lc);
         else
             merge_idx = 0;
@@ -2164,16 +2192,16 @@ static void hls_prediction_unit(HEVCLocalContext *lc,
 
         luma_mc_uni(lc, pps, sps, dst0, linesize[0], ref0->f,
                     &current_mv.mv[0], x0, y0, nPbW, nPbH,
-                    s->sh.luma_weight_l0[current_mv.ref_idx[0]],
-                    s->sh.luma_offset_l0[current_mv.ref_idx[0]]);
+                    lc->sh->luma_weight_l0[current_mv.ref_idx[0]],
+                    lc->sh->luma_offset_l0[current_mv.ref_idx[0]]);
 
         if (sps->chroma_format_idc) {
             chroma_mc_uni(lc, pps, sps, dst1, linesize[1], ref0->f->data[1], ref0->f->linesize[1],
                           0, x0_c, y0_c, nPbW_c, nPbH_c, &current_mv,
-                          s->sh.chroma_weight_l0[current_mv.ref_idx[0]][0], s->sh.chroma_offset_l0[current_mv.ref_idx[0]][0]);
+                          lc->sh->chroma_weight_l0[current_mv.ref_idx[0]][0], lc->sh->chroma_offset_l0[current_mv.ref_idx[0]][0]);
             chroma_mc_uni(lc, pps, sps, dst2, linesize[2], ref0->f->data[2], ref0->f->linesize[2],
                           0, x0_c, y0_c, nPbW_c, nPbH_c, &current_mv,
-                          s->sh.chroma_weight_l0[current_mv.ref_idx[0]][1], s->sh.chroma_offset_l0[current_mv.ref_idx[0]][1]);
+                          lc->sh->chroma_weight_l0[current_mv.ref_idx[0]][1], lc->sh->chroma_offset_l0[current_mv.ref_idx[0]][1]);
         }
     } else if (current_mv.pred_flag == PF_L1) {
         int x0_c = x0 >> sps->hshift[1];
@@ -2183,17 +2211,17 @@ static void hls_prediction_unit(HEVCLocalContext *lc,
 
         luma_mc_uni(lc, pps, sps, dst0, linesize[0], ref1->f,
                     &current_mv.mv[1], x0, y0, nPbW, nPbH,
-                    s->sh.luma_weight_l1[current_mv.ref_idx[1]],
-                    s->sh.luma_offset_l1[current_mv.ref_idx[1]]);
+                    lc->sh->luma_weight_l1[current_mv.ref_idx[1]],
+                    lc->sh->luma_offset_l1[current_mv.ref_idx[1]]);
 
         if (sps->chroma_format_idc) {
             chroma_mc_uni(lc, pps, sps, dst1, linesize[1], ref1->f->data[1], ref1->f->linesize[1],
                           1, x0_c, y0_c, nPbW_c, nPbH_c, &current_mv,
-                          s->sh.chroma_weight_l1[current_mv.ref_idx[1]][0], s->sh.chroma_offset_l1[current_mv.ref_idx[1]][0]);
+                          lc->sh->chroma_weight_l1[current_mv.ref_idx[1]][0], lc->sh->chroma_offset_l1[current_mv.ref_idx[1]][0]);
 
             chroma_mc_uni(lc, pps, sps, dst2, linesize[2], ref1->f->data[2], ref1->f->linesize[2],
                           1, x0_c, y0_c, nPbW_c, nPbH_c, &current_mv,
-                          s->sh.chroma_weight_l1[current_mv.ref_idx[1]][1], s->sh.chroma_offset_l1[current_mv.ref_idx[1]][1]);
+                          lc->sh->chroma_weight_l1[current_mv.ref_idx[1]][1], lc->sh->chroma_offset_l1[current_mv.ref_idx[1]][1]);
         }
     } else if (current_mv.pred_flag == PF_BI) {
         int x0_c = x0 >> sps->hshift[1];
@@ -2444,7 +2472,7 @@ static int hls_coding_unit(HEVCLocalContext *lc, const HEVCContext *s,
     } else
         lc->cu.cu_transquant_bypass_flag = 0;
 
-    if (s->sh.slice_type != HEVC_SLICE_I) {
+    if (lc->sh->slice_type != HEVC_SLICE_I) {
         const int x0b = av_zero_extend(x0, sps->log2_ctb_size);
         const int y0b = av_zero_extend(y0, sps->log2_ctb_size);
         uint8_t skip_flag = ff_hevc_skip_flag_decode(lc, l->skip_flag,
@@ -2470,12 +2498,12 @@ static int hls_coding_unit(HEVCLocalContext *lc, const HEVCContext *s,
                             x0, y0, cb_size, cb_size, log2_cb_size, 0, idx);
         intra_prediction_unit_default_value(lc, l, sps, x0, y0, log2_cb_size);
 
-        if (!s->sh.disable_deblocking_filter_flag)
+        if (!lc->sh->disable_deblocking_filter_flag)
             ff_hevc_deblocking_boundary_strengths(lc, l, pps, x0, y0, log2_cb_size);
     } else {
         int pcm_flag = 0;
 
-        if (s->sh.slice_type != HEVC_SLICE_I)
+        if (lc->sh->slice_type != HEVC_SLICE_I)
             lc->cu.pred_mode = ff_hevc_pred_mode_decode(lc);
         if (lc->cu.pred_mode != MODE_INTRA ||
             log2_cb_size == sps->log2_min_cb_size) {
@@ -2575,7 +2603,7 @@ static int hls_coding_unit(HEVCLocalContext *lc, const HEVCContext *s,
                 if (ret < 0)
                     return ret;
             } else {
-                if (!s->sh.disable_deblocking_filter_flag)
+                if (!lc->sh->disable_deblocking_filter_flag)
                     ff_hevc_deblocking_boundary_strengths(lc, l, pps, x0, y0, log2_cb_size);
             }
         }
@@ -2586,13 +2614,13 @@ static int hls_coding_unit(HEVCLocalContext *lc, const HEVCContext *s,
 
     x = y_cb * min_cb_width + x_cb;
     for (y = 0; y < length; y++) {
-        memset(&l->qp_y_tab[x], lc->qp_y, length);
+        memset(&l->qp_y_tab[x], lc->sub.qp_y, length);
         x += min_cb_width;
     }
 
     if(((x0 + (1<<log2_cb_size)) & qp_block_mask) == 0 &&
        ((y0 + (1<<log2_cb_size)) & qp_block_mask) == 0) {
-        lc->qPy_pred = lc->qp_y;
+        lc->sub.qPy_pred = lc->sub.qp_y;
     }
 
     set_ct_depth(sps, l->tab_ct_depth, x0, y0, log2_cb_size, lc->ct_depth);
@@ -2626,7 +2654,7 @@ static int hls_coding_quadtree(HEVCLocalContext *lc,
         lc->tu.cu_qp_delta          = 0;
     }
 
-    if (s->sh.cu_chroma_qp_offset_enabled_flag &&
+    if (lc->sh->cu_chroma_qp_offset_enabled_flag &&
         log2_cb_size >= sps->log2_ctb_size - pps->diff_cu_chroma_qp_offset_depth) {
         lc->tu.is_cu_chroma_qp_offset_coded = 0;
     }
@@ -2666,7 +2694,7 @@ static int hls_coding_quadtree(HEVCLocalContext *lc,
 
         if(((x0 + (1<<log2_cb_size)) & qp_block_mask) == 0 &&
             ((y0 + (1<<log2_cb_size)) & qp_block_mask) == 0)
-            lc->qPy_pred = lc->qp_y;
+            lc->sub.qPy_pred = lc->sub.qp_y;
 
         if (more_data)
             return ((x1 + cb_size_split) < sps->width ||
@@ -2698,22 +2726,23 @@ static void hls_decode_neighbour(HEVCLocalContext *lc,
                                  const HEVCPPS *pps, const HEVCSPS *sps,
                                  int x_ctb, int y_ctb, int ctb_addr_ts)
 {
-    const HEVCContext *const s = lc->parent;
     int ctb_size          = 1 << sps->log2_ctb_size;
     int ctb_addr_rs       = pps->ctb_addr_ts_to_rs[ctb_addr_ts];
-    int ctb_addr_in_slice = ctb_addr_rs - s->sh.slice_addr;
+    int ctb_addr_in_slice = ctb_addr_rs - lc->sh->slice_addr;
 
-    l->tab_slice_address[ctb_addr_rs] = s->sh.slice_addr;
+    /* the tile-parallel path pre-fills this serially, workers only read it */
+    if (!lc->tile_bs_defer)
+        l->tab_slice_address[ctb_addr_rs] = lc->sh->slice_addr;
 
     if (pps->entropy_coding_sync_enabled_flag) {
         if (x_ctb == 0 && (y_ctb & (ctb_size - 1)) == 0)
-            lc->first_qp_group = 1;
+            lc->sub.first_qp_group = 1;
         lc->end_of_tiles_x = sps->width;
     } else if (pps->tiles_enabled_flag) {
         if (ctb_addr_ts && pps->tile_id[ctb_addr_ts] != pps->tile_id[ctb_addr_ts - 1]) {
             int idxX = pps->col_idxX[x_ctb >> sps->log2_ctb_size];
             lc->end_of_tiles_x   = x_ctb + (pps->column_width[idxX] << sps->log2_ctb_size);
-            lc->first_qp_group   = 1;
+            lc->sub.first_qp_group   = 1;
         }
     } else {
         lc->end_of_tiles_x = sps->width;
@@ -2744,51 +2773,89 @@ static void hls_decode_neighbour(HEVCLocalContext *lc,
     lc->ctb_up_left_flag = ((x_ctb > 0) && (y_ctb > 0)  && (ctb_addr_in_slice-1 >= sps->ctb_width) && (pps->tile_id[ctb_addr_ts] == pps->tile_id[pps->ctb_addr_rs_to_ts[ctb_addr_rs-1 - sps->ctb_width]]));
 }
 
+/* Decode one CTB from the substream in lc->sub. */
+static int decode_ctb_data(const HEVCContext *s, const HEVCLayerContext *l,
+                           HEVCLocalContext *lc, int ctb_addr_rs)
+{
+    const HEVCPPS   *const pps = s->pps;
+    const HEVCSPS   *const sps = pps->sps;
+    const int ctb_addr_ts = pps->ctb_addr_rs_to_ts[ctb_addr_rs];
+    const int x_ctb       = (ctb_addr_rs % sps->ctb_width) << sps->log2_ctb_size;
+    const int y_ctb       = (ctb_addr_rs / sps->ctb_width) << sps->log2_ctb_size;
+    int ret;
+
+    hls_decode_neighbour(lc, l, pps, sps, x_ctb, y_ctb, ctb_addr_ts);
+
+    ret = ff_hevc_cabac_init(lc, pps, ctb_addr_ts);
+    if (ret < 0)
+        goto fail;
+
+    hls_sao_param(lc, l, pps, sps,
+                  ctb_addr_rs % sps->ctb_width, ctb_addr_rs / sps->ctb_width);
+
+    l->deblock[ctb_addr_rs].beta_offset = lc->sh->beta_offset;
+    l->deblock[ctb_addr_rs].tc_offset   = lc->sh->tc_offset;
+    l->filter_slice_edges[ctb_addr_rs]  = lc->sh->slice_loop_filter_across_slices_enabled_flag;
+
+    ret = hls_coding_quadtree(lc, l, pps, sps, x_ctb, y_ctb, sps->log2_ctb_size, 0);
+    if (ret < 0)
+        goto fail;
+
+    ff_hevc_save_states(lc, pps, ctb_addr_ts + 1);
+
+    return ret;
+
+fail:
+    l->tab_slice_address[ctb_addr_rs] = -1;
+    return ret;
+}
+
+static int decode_ctb(HEVCContext *s, const HEVCLayerContext *l,
+                      HEVCLocalContext *lc, int ctb_addr_rs)
+{
+    const HEVCPPS   *const pps = s->pps;
+    const HEVCSPS   *const sps = pps->sps;
+    const int ctb_size = 1 << sps->log2_ctb_size;
+    const int x_ctb    = (ctb_addr_rs % sps->ctb_width) << sps->log2_ctb_size;
+    const int y_ctb    = (ctb_addr_rs / sps->ctb_width) << sps->log2_ctb_size;
+    int ret = decode_ctb_data(s, l, lc, ctb_addr_rs);
+
+    if (ret >= 0)
+        ff_hevc_hls_filters(lc, l, pps, x_ctb, y_ctb, ctb_size);
+
+    return ret;
+}
+
 static int hls_decode_entry(HEVCContext *s, GetBitContext *gb)
 {
     HEVCLocalContext *const lc = &s->local_ctx[0];
     const HEVCLayerContext *const l = &s->layers[s->cur_layer];
     const HEVCPPS   *const pps = s->pps;
     const HEVCSPS   *const sps = pps->sps;
-    const uint8_t *slice_data = gb->buffer + s->sh.data_offset;
-    const size_t   slice_size = gb->buffer_end - gb->buffer - s->sh.data_offset;
     int ctb_size    = 1 << sps->log2_ctb_size;
     int more_data   = 1;
     int x_ctb       = 0;
     int y_ctb       = 0;
-    int ctb_addr_ts = pps->ctb_addr_rs_to_ts[s->sh.slice_ctb_addr_rs];
-    int ret;
+    int ctb_addr_ts = pps->ctb_addr_rs_to_ts[lc->sh->slice_ctb_addr_rs];
+
+    /* The slice segment is one buffer, so CABAC stays open across tile and
+     * WPP row boundaries. */
+    lc->sub.data   = gb->buffer + lc->sh->data_offset;
+    lc->sub.size   = get_bits_bytesize(gb, 1) - lc->sh->data_offset;
+    lc->sub.opened = 0;
 
     while (more_data && ctb_addr_ts < sps->ctb_size) {
         int ctb_addr_rs = pps->ctb_addr_ts_to_rs[ctb_addr_ts];
 
         x_ctb = (ctb_addr_rs % ((sps->width + ctb_size - 1) >> sps->log2_ctb_size)) << sps->log2_ctb_size;
         y_ctb = (ctb_addr_rs / ((sps->width + ctb_size - 1) >> sps->log2_ctb_size)) << sps->log2_ctb_size;
-        hls_decode_neighbour(lc, l, pps, sps, x_ctb, y_ctb, ctb_addr_ts);
 
-        ret = ff_hevc_cabac_init(lc, pps, ctb_addr_ts, slice_data, slice_size, 0);
-        if (ret < 0) {
-            l->tab_slice_address[ctb_addr_rs] = -1;
-            return ret;
-        }
-
-        hls_sao_param(lc, l, pps, sps,
-                      x_ctb >> sps->log2_ctb_size, y_ctb >> sps->log2_ctb_size);
-
-        l->deblock[ctb_addr_rs].beta_offset = s->sh.beta_offset;
-        l->deblock[ctb_addr_rs].tc_offset   = s->sh.tc_offset;
-        l->filter_slice_edges[ctb_addr_rs]  = s->sh.slice_loop_filter_across_slices_enabled_flag;
-
-        more_data = hls_coding_quadtree(lc, l, pps, sps, x_ctb, y_ctb, sps->log2_ctb_size, 0);
-        if (more_data < 0) {
-            l->tab_slice_address[ctb_addr_rs] = -1;
+        more_data = decode_ctb(s, l, lc, ctb_addr_rs);
+        if (more_data < 0)
             return more_data;
-        }
 
 
         ctb_addr_ts++;
-        ff_hevc_save_states(lc, pps, ctb_addr_ts);
-        ff_hevc_hls_filters(lc, l, pps, x_ctb, y_ctb, ctb_size);
     }
 
     if (x_ctb + ctb_size >= sps->width &&
@@ -2796,6 +2863,22 @@ static int hls_decode_entry(HEVCContext *s, GetBitContext *gb)
         ff_hevc_hls_filter(lc, l, pps, x_ctb, y_ctb, ctb_size);
 
     return ctb_addr_ts;
+}
+
+/* Bind lc to a slice without touching HEVCContext, so that tiles of
+ * different slices can be decoded interleaved. */
+static void bind_slice_ctx(HEVCLocalContext *lc, const SliceHeader *sh,
+                           const RefPicList *rpl, const HEVCFrame *collocated_ref)
+{
+    lc->sh             = sh;
+    lc->rpl            = rpl;
+    lc->collocated_ref = collocated_ref;
+}
+
+static void bind_current_slice(HEVCContext *s, HEVCLocalContext *lc)
+{
+    bind_slice_ctx(lc, &s->sh, s->cur_frame ? s->cur_frame->refPicList : NULL,
+                   s->collocated_ref);
 }
 
 static int hls_decode_entry_wpp(AVCodecContext *avctx, void *hevc_lclist,
@@ -2809,18 +2892,17 @@ static int hls_decode_entry_wpp(AVCodecContext *avctx, void *hevc_lclist,
     int ctb_size    = 1 << sps->log2_ctb_size;
     int more_data   = 1;
     int ctb_row = job;
-    int ctb_addr_rs = s->sh.slice_ctb_addr_rs + ctb_row * ((sps->width + ctb_size - 1) >> sps->log2_ctb_size);
+    int ctb_addr_rs = lc->sh->slice_ctb_addr_rs + ctb_row * ((sps->width + ctb_size - 1) >> sps->log2_ctb_size);
     int ctb_addr_ts = pps->ctb_addr_rs_to_ts[ctb_addr_rs];
-
-    const uint8_t *data      = s->data + s->sh.offset[ctb_row];
-    const size_t   data_size = s->sh.size[ctb_row];
 
     int progress = 0;
 
     int ret;
 
-    if (ctb_row)
-        ff_init_cabac_decoder(&lc->cc, data, data_size);
+    /* Substream of this row, opened at its first CTB */
+    lc->sub.data   = s->data + lc->sh->offset[ctb_row];
+    lc->sub.size   = lc->sh->size[ctb_row];
+    lc->sub.opened = 0;
 
     while(more_data && ctb_addr_ts < sps->ctb_size) {
         int x_ctb = (ctb_addr_rs % sps->ctb_width) << sps->log2_ctb_size;
@@ -2840,15 +2922,15 @@ static int hls_decode_entry_wpp(AVCodecContext *avctx, void *hevc_lclist,
             return 0;
         }
 
-        ret = ff_hevc_cabac_init(lc, pps, ctb_addr_ts, data, data_size, 1);
+        ret = ff_hevc_cabac_init(lc, pps, ctb_addr_ts);
         if (ret < 0)
             goto error;
         hls_sao_param(lc, l, pps, sps,
                       x_ctb >> sps->log2_ctb_size, y_ctb >> sps->log2_ctb_size);
 
-        l->deblock[ctb_addr_rs].beta_offset = s->sh.beta_offset;
-        l->deblock[ctb_addr_rs].tc_offset   = s->sh.tc_offset;
-        l->filter_slice_edges[ctb_addr_rs]  = s->sh.slice_loop_filter_across_slices_enabled_flag;
+        l->deblock[ctb_addr_rs].beta_offset = lc->sh->beta_offset;
+        l->deblock[ctb_addr_rs].tc_offset   = lc->sh->tc_offset;
+        l->filter_slice_edges[ctb_addr_rs]  = lc->sh->slice_loop_filter_across_slices_enabled_flag;
 
         more_data = hls_coding_quadtree(lc, l, pps, sps, x_ctb, y_ctb, sps->log2_ctb_size, 0);
 
@@ -2863,7 +2945,7 @@ static int hls_decode_entry_wpp(AVCodecContext *avctx, void *hevc_lclist,
         ff_thread_progress_report(&s->wpp_progress[ctb_row], ++progress);
         ff_hevc_hls_filters(lc, l, pps, x_ctb, y_ctb, ctb_size);
 
-        if (!more_data && (x_ctb+ctb_size) < sps->width && ctb_row != s->sh.num_entry_point_offsets) {
+        if (!more_data && (x_ctb+ctb_size) < sps->width && ctb_row != lc->sh->num_entry_point_offsets) {
             /* Casting const away here is safe, because it is an atomic operation. */
             atomic_store((atomic_int*)&s->wpp_err, 1);
             ff_thread_progress_report(&s->wpp_progress[ctb_row], INT_MAX);
@@ -2919,47 +3001,40 @@ static int wpp_progress_init(HEVCContext *s, unsigned count)
     return 0;
 }
 
-static int hls_slice_data_wpp(HEVCContext *s, const H2645NAL *nal)
+static int alloc_local_ctxs(HEVCContext *s)
 {
-    const HEVCPPS *const pps = s->pps;
-    const HEVCSPS *const sps = pps->sps;
-    const uint8_t *data = nal->data;
-    int length          = nal->size;
-    int *ret;
-    int64_t offset;
-    int64_t startheader, cmpt = 0;
-    int i, j, res = 0;
+    HEVCLocalContext *tmp;
 
-    if (s->sh.slice_ctb_addr_rs + s->sh.num_entry_point_offsets * sps->ctb_width >= sps->ctb_width * sps->ctb_height) {
-        av_log(s->avctx, AV_LOG_ERROR, "WPP ctb addresses are wrong (%d %d %d %d)\n",
-            s->sh.slice_ctb_addr_rs, s->sh.num_entry_point_offsets,
-            sps->ctb_width, sps->ctb_height
-        );
-        return AVERROR_INVALIDDATA;
+    if (s->avctx->thread_count <= s->nb_local_ctx)
+        return 0;
+
+    tmp = av_malloc_array(s->avctx->thread_count, sizeof(*s->local_ctx));
+    if (!tmp)
+        return AVERROR(ENOMEM);
+
+    memcpy(tmp, s->local_ctx, sizeof(*s->local_ctx) * s->nb_local_ctx);
+    av_free(s->local_ctx);
+    s->local_ctx = tmp;
+
+    for (unsigned i = s->nb_local_ctx; i < s->avctx->thread_count; i++) {
+        tmp = &s->local_ctx[i];
+
+        memset(tmp, 0, sizeof(*tmp));
+
+        tmp->logctx             = s->avctx;
+        tmp->parent             = s;
+        tmp->common_cabac_state = &s->cabac;
     }
 
-    if (s->avctx->thread_count > s->nb_local_ctx) {
-        HEVCLocalContext *tmp = av_malloc_array(s->avctx->thread_count, sizeof(*s->local_ctx));
+    s->nb_local_ctx = s->avctx->thread_count;
 
-        if (!tmp)
-            return AVERROR(ENOMEM);
+    return 0;
+}
 
-        memcpy(tmp, s->local_ctx, sizeof(*s->local_ctx) * s->nb_local_ctx);
-        av_free(s->local_ctx);
-        s->local_ctx = tmp;
-
-        for (unsigned i = s->nb_local_ctx; i < s->avctx->thread_count; i++) {
-            tmp = &s->local_ctx[i];
-
-            memset(tmp, 0, sizeof(*tmp));
-
-            tmp->logctx             = s->avctx;
-            tmp->parent             = s;
-            tmp->common_cabac_state = &s->cabac;
-        }
-
-        s->nb_local_ctx = s->avctx->thread_count;
-    }
+static int slice_substreams_init(HEVCContext *s, const H2645NAL *nal)
+{
+    int64_t offset, startheader, cmpt = 0;
+    int j;
 
     offset = s->sh.data_offset;
 
@@ -2970,7 +3045,7 @@ static int hls_slice_data_wpp(HEVCContext *s, const H2645NAL *nal)
         }
     }
 
-    for (i = 1; i < s->sh.num_entry_point_offsets; i++) {
+    for (int i = 1; i < s->sh.num_entry_point_offsets; i++) {
         offset += (s->sh.entry_point_offset[i - 1] - cmpt);
         for (j = 0, cmpt = 0, startheader = offset
              + s->sh.entry_point_offset[i]; j < nal->skipped_bytes; j++) {
@@ -2985,21 +3060,644 @@ static int hls_slice_data_wpp(HEVCContext *s, const H2645NAL *nal)
     }
 
     offset += s->sh.entry_point_offset[s->sh.num_entry_point_offsets - 1] - cmpt;
-    if (length < offset) {
+    if (nal->size < offset) {
         av_log(s->avctx, AV_LOG_ERROR, "entry_point_offset table is corrupted\n");
         return AVERROR_INVALIDDATA;
     }
-    s->sh.size  [s->sh.num_entry_point_offsets] = length - offset;
+    s->sh.size  [s->sh.num_entry_point_offsets] = nal->size - offset;
     s->sh.offset[s->sh.num_entry_point_offsets] = offset;
 
     s->sh.offset[0] = s->sh.data_offset;
     s->sh.size[0]   = s->sh.offset[1] - s->sh.offset[0];
 
-    s->data = data;
+    s->data = nal->data;
 
-    for (i = 1; i < s->nb_local_ctx; i++) {
-        s->local_ctx[i].first_qp_group = 1;
-        s->local_ctx[i].qp_y = s->local_ctx[0].qp_y;
+    return 0;
+}
+
+/* Row major traversal of tiled pictures. In tile scan order the lower CTB
+ * rows are published only after the last tile column, stalling frame
+ * threading; here each CTB row is finished across all columns first. */
+
+/* Point a substream at new data; CABAC and QP prediction restart. */
+static void substream_load(HEVCSubstream *sub, const uint8_t *data, size_t size,
+                           int qp_y_seed)
+{
+    sub->data   = data;
+    sub->size   = size;
+    sub->opened = 0;
+
+    sub->first_qp_group  = 1;
+    sub->qp_y            = qp_y_seed;
+    sub->cu_qp_offset_cb = 0;
+    sub->cu_qp_offset_cr = 0;
+}
+
+/* Finish filtering the last CTB of the picture, as hls_decode_entry() does. */
+static void finish_last_ctb_filter(HEVCContext *s, const HEVCLayerContext *l,
+                                   HEVCLocalContext *lc, int x_ctb, int y_ctb)
+{
+    const HEVCPPS *const pps = s->pps;
+    const HEVCSPS *const sps = pps->sps;
+    const int ctb_size = 1 << sps->log2_ctb_size;
+
+    if (x_ctb + ctb_size >= sps->width && y_ctb + ctb_size >= sps->height)
+        ff_hevc_hls_filter(lc, l, pps, x_ctb, y_ctb, ctb_size);
+}
+
+static int tile_interleave_wanted(const HEVCContext *s, const HEVCPPS *pps)
+{
+    if (!s->tile_interleave || !pps || !pps->tiles_enabled_flag ||
+        pps->entropy_coding_sync_enabled_flag || pps->num_tile_columns <= 1)
+        return 0;
+
+    if (s->tile_interleave < 0 && !(s->avctx->active_thread_type & FF_THREAD_FRAME))
+        return 0;
+
+    return pps->num_tile_columns * pps->num_tile_rows > 1;
+}
+
+static int slice_threads_wanted(const HEVCContext *s, const HEVCPPS *pps)
+{
+    return s->avctx->active_thread_type == FF_THREAD_SLICE &&
+           pps                                         &&
+           !pps->tiles_enabled_flag                    &&
+           !pps->entropy_coding_sync_enabled_flag      &&
+           !pps->constrained_intra_pred_flag           &&
+           !pps->pps_scc_extension_flag;
+}
+
+static int alloc_tile_streams(HEVCContext *s, unsigned n)
+{
+    if (n > s->tile_streams_alloc) {
+        void *tmp = av_realloc_array(s->tile_streams, n, sizeof(*s->tile_streams));
+
+        if (!tmp)
+            return AVERROR(ENOMEM);
+
+        s->tile_streams       = tmp;
+        s->tile_streams_alloc = n;
+    }
+
+    memset(s->tile_streams, 0, n * sizeof(*s->tile_streams));
+
+    return 0;
+}
+
+static int alloc_tile_segments(HEVCContext *s, unsigned n)
+{
+    if (n > s->tile_segments_alloc) {
+        void *tmp = av_realloc_array(s->tile_segments, n, sizeof(*s->tile_segments));
+
+        if (!tmp)
+            return AVERROR(ENOMEM);
+
+        s->tile_segments       = tmp;
+        s->tile_segments_alloc = n;
+    }
+
+    return 0;
+}
+
+static int alloc_substreams(HEVCContext *s, unsigned n)
+{
+    if (n > s->nb_substreams) {
+        HEVCSubstream *tmp = av_realloc_array(s->substreams, n, sizeof(*tmp));
+
+        if (!tmp)
+            return AVERROR(ENOMEM);
+
+        memset(tmp + s->nb_substreams, 0,
+               (n - s->nb_substreams) * sizeof(*tmp));
+
+        s->substreams    = tmp;
+        s->nb_substreams = n;
+    }
+
+    return 0;
+}
+
+/* One CABAC state per tile column suffices: tile_id is assigned in tile row
+ * major order, so tile % num_tile_columns is the column. Within a tile the
+ * walk visits CTBs in increasing ts, so each segment is entered at its
+ * first CTB.
+ */
+static int decode_tiles_row_major(HEVCContext *s, const HEVCLayerContext *l,
+                                  HEVCTileStream *tiles)
+{
+    const HEVCPPS   *const pps = s->pps;
+    const HEVCSPS   *const sps = pps->sps;
+    HEVCLocalContext *const lc = &s->local_ctx[0];
+    HEVCSubstream *cur = NULL;
+    int last_ctb_decoded = 0;
+    int ret;
+
+    for (int rs = 0; rs < sps->ctb_size; rs++) {
+        const int ts   = pps->ctb_addr_rs_to_ts[rs];
+        const int tile = pps->tile_id[ts];
+        HEVCTileStream *const t   = &tiles[tile];
+        HEVCSubstream  *const sub = &s->substreams[tile % pps->num_tile_columns];
+        int enter = t->next_seg < t->end_seg &&
+                    s->tile_segments[t->next_seg].start_ts == ts;
+
+        if (enter)
+            t->seg = &s->tile_segments[t->next_seg++];
+
+        /* No segment covers this CTB: damaged input, either a segment
+         * ended early or a slice is missing
+         */
+        if (!t->seg)
+            continue;
+
+        if (cur != sub) {
+            if (cur)
+                *cur = lc->sub;
+            lc->sub = *sub;
+            cur = sub;
+        }
+
+        bind_slice_ctx(lc, t->seg->sh, t->seg->rpl, t->seg->collocated_ref);
+
+        if (enter) {
+            substream_load(&lc->sub, t->seg->data, t->seg->size,
+                           t->seg->qp_y_seed);
+            lc->sub.qPy_pred = t->seg->sh->slice_qp;
+        }
+
+        ret = decode_ctb(s, l, lc, rs);
+        if (ret < 0)
+            return ret;
+
+        if (rs == sps->ctb_size - 1)
+            last_ctb_decoded = 1;
+
+        if (!ret)
+            t->seg = NULL;
+    }
+
+    /* lc still carries the slice of the last column */
+    if (last_ctb_decoded)
+        finish_last_ctb_filter(s, l, lc,
+                               (sps->ctb_width  - 1) << sps->log2_ctb_size,
+                               (sps->ctb_height - 1) << sps->log2_ctb_size);
+
+    return 0;
+}
+
+/* Tiles bound together in one slice by entry points. */
+static int hls_decode_entry_tiles(HEVCContext *s, const H2645NAL *nal)
+{
+    const HEVCLayerContext *const l = &s->layers[s->cur_layer];
+    const HEVCPPS   *const pps = s->pps;
+    const HEVCSPS   *const sps = pps->sps;
+    const int nb_tiles = pps->num_tile_columns * pps->num_tile_rows;
+    int ret;
+
+    ret = slice_substreams_init(s, nal);
+    if (ret < 0)
+        return ret;
+
+    ret = alloc_substreams(s, pps->num_tile_columns);
+    if (ret < 0)
+        return ret;
+
+    ret = alloc_tile_streams(s, nb_tiles);
+    if (ret < 0)
+        return ret;
+
+    ret = alloc_tile_segments(s, nb_tiles);
+    if (ret < 0)
+        return ret;
+
+    for (int i = 0; i < nb_tiles; i++) {
+        HEVCTileSegment *const seg = &s->tile_segments[i];
+        const int start_ts = pps->ctb_addr_rs_to_ts[pps->tile_pos_rs[i]];
+
+        if (s->sh.size[i] <= 0 || pps->tile_id[start_ts] != i)
+            return AVERROR_INVALIDDATA;
+
+        seg->sh        = &s->sh;
+        seg->rpl       = s->cur_frame->refPicList;
+        seg->collocated_ref = s->collocated_ref;
+        seg->data      = s->data + s->sh.offset[i];
+        seg->size      = s->sh.size[i];
+        seg->start_ts  = start_ts;
+        /* The QP seed is the value decode_slice_data() left in lc[0]; with
+         * cu_qp_delta enabled it must not be overwritten with slice_qp */
+        seg->qp_y_seed = s->local_ctx[0].sub.qp_y;
+
+        s->tile_streams[i].next_seg = i;
+        s->tile_streams[i].end_seg  = i + 1;
+    }
+
+    ret = decode_tiles_row_major(s, l, s->tile_streams);
+    if (ret < 0)
+        return ret;
+
+    return sps->ctb_size;
+}
+
+/* A size going negative on damaged input is caught here. */
+static int tile_slice_payload(const HEVCTileSlice *sl,
+                              const uint8_t **data, size_t *size)
+{
+    if (sl->size <= 0 || sl->sh.data_offset >= (unsigned)sl->size)
+        return AVERROR_INVALIDDATA;
+
+    *data = sl->data + sl->sh.data_offset;
+    *size = sl->size - sl->sh.data_offset;
+
+    return 0;
+}
+
+/* A slice without entry points lies within a single tile, so an independent
+ * one can be deferred; a dependent one cannot be reordered. Under slice
+ * threading, the slices of an untiled picture are deferred as well.
+ */
+static int slice_is_deferrable(const HEVCContext *s)
+{
+    const HEVCPPS *const pps = s->pps;
+    int start_ts;
+
+    if (s->sh.num_entry_point_offsets != 0      ||
+        s->sh.dependent_slice_segment_flag      ||
+        s->cur_layer != 0                       ||
+        !s->cur_frame)
+        return 0;
+
+    /* Never mix in slices collected for another frame */
+    if (s->nb_tile_slices && s->cur_frame != s->tile_slices_frame)
+        return 0;
+
+    if (slice_threads_wanted(s, pps))
+        return 1;
+
+    if (!tile_interleave_wanted(s, pps))
+        return 0;
+
+    start_ts = pps->ctb_addr_rs_to_ts[s->sh.slice_ctb_addr_rs];
+
+    if (start_ts < 0 || start_ts >= pps->sps->ctb_size)
+        return 0;
+
+    return 1;
+}
+
+/* Returns 1 if deferred, 0 if not eligible, <0 on error. Decoding it right
+ * away instead would put it ahead of the slices already collected. */
+static int defer_tile_slice(HEVCContext *s, const H2645NAL *nal)
+{
+    const HEVCPPS *const pps = s->pps;
+    HEVCTileSlice *sl;
+    int start_ts;
+
+    if (!slice_is_deferrable(s))
+        return 0;
+
+    start_ts = pps->ctb_addr_rs_to_ts[s->sh.slice_ctb_addr_rs];
+
+    if (s->nb_tile_slices >= s->tile_slices_alloc) {
+        unsigned n = s->tile_slices_alloc ? s->tile_slices_alloc * 2 : 8;
+        void *tmp = av_realloc_array(s->tile_slices, n, sizeof(*s->tile_slices));
+
+        if (!tmp)
+            return AVERROR(ENOMEM);
+
+        s->tile_slices       = tmp;
+        s->tile_slices_alloc = n;
+    }
+
+    if (!s->nb_tile_slices) {
+        s->tile_slices_frame = s->cur_frame;
+        s->tile_slices_layer = s->cur_layer;
+    }
+
+    sl = &s->tile_slices[s->nb_tile_slices++];
+
+    sl->sh        = s->sh;
+    sl->data      = nal->data;
+    sl->size      = nal->size;
+    sl->start_ts  = start_ts;
+    sl->qp_y_seed = s->local_ctx[0].sub.qp_y;
+
+    /* By decode time HEVCContext holds the state of the last slice */
+    sl->rpl            = s->cur_frame->refPicList;
+    sl->collocated_ref = s->collocated_ref;
+
+    /* The heap arrays are reused by the next slice header. They are unused
+     * here (no entry points), so clear them rather than alias. */
+    sl->sh.entry_point_offset = NULL;
+    sl->sh.offset             = NULL;
+    sl->sh.size               = NULL;
+
+    return 1;
+}
+
+/* Build the segment table and the per-tile runs of segments from the
+ * deferred slices. Return 1 if start_ts increases strictly and every tile
+ * begins with a segment at its first CTB, 0 otherwise (the caller then
+ * decodes the slices in their original order), <0 on error.
+ */
+static int build_tile_streams(HEVCContext *s, unsigned nb)
+{
+    const HEVCPPS *const pps = s->pps;
+    const HEVCSPS *const sps = pps->sps;
+    const unsigned nb_tiles = pps->num_tile_columns * pps->num_tile_rows;
+    int ret;
+
+    ret = alloc_tile_streams(s, nb_tiles);
+    if (ret < 0)
+        return ret;
+
+    ret = alloc_tile_segments(s, nb);
+    if (ret < 0)
+        return ret;
+
+    /* The check below keeps start_ts strictly increasing, so the segments
+     * of a tile form one run of the table.
+     */
+    for (unsigned i = 0; i < nb; i++) {
+        const HEVCTileSlice *const sl = &s->tile_slices[i];
+        HEVCTileSegment *const seg = &s->tile_segments[i];
+        HEVCTileStream *t;
+        const uint8_t *data;
+        size_t size;
+        int tile;
+
+        if (sl->start_ts < 0 || sl->start_ts >= sps->ctb_size ||
+            (i && sl->start_ts <= sl[-1].start_ts))
+            return 0;
+
+        if (tile_slice_payload(sl, &data, &size) < 0)
+            return 0;
+
+        tile = pps->tile_id[sl->start_ts];
+        t    = &s->tile_streams[tile];
+
+        if (!t->end_seg) {
+            if (sl->start_ts != pps->ctb_addr_rs_to_ts[pps->tile_pos_rs[tile]])
+                return 0;
+            t->next_seg = i;
+        }
+        t->end_seg = i + 1;
+
+        seg->sh        = &sl->sh;
+        seg->rpl       = sl->rpl;
+        seg->collocated_ref = sl->collocated_ref;
+        seg->data      = data;
+        seg->size      = size;
+        seg->start_ts  = sl->start_ts;
+        seg->qp_y_seed = sl->qp_y_seed;
+    }
+
+    for (unsigned i = 0; i < nb_tiles; i++)
+        if (!s->tile_streams[i].end_seg)
+            return 0;
+
+    return 1;
+}
+
+static int hls_decode_entry_slice(AVCodecContext *avctx, void *hevc_lclist,
+                                  int job, int thread)
+{
+    HEVCLocalContext *lc = &((HEVCLocalContext *)hevc_lclist)[thread];
+    const HEVCContext *const s = lc->parent;
+    const HEVCLayerContext *const l = &s->layers[s->tile_slices_layer];
+    const HEVCPPS *const pps = s->pps;
+    const HEVCTileSlice *const sl = &s->tile_slices[job];
+    const uint8_t *data;
+    size_t size;
+    int more_data = 1, ts = sl->start_ts;
+
+    tile_slice_payload(sl, &data, &size);
+
+    bind_slice_ctx(lc, &sl->sh, sl->rpl, sl->collocated_ref);
+    substream_load(&lc->sub, data, size, sl->qp_y_seed);
+    lc->slice_bs_defer = 1;
+
+    while (more_data && ts < sl->end_ts) {
+        more_data = decode_ctb_data(s, l, lc, pps->ctb_addr_ts_to_rs[ts]);
+        if (more_data < 0)
+            return more_data;
+        ts++;
+    }
+
+    return ts;
+}
+
+/* Returns 1 if decoded, 0 to decode the slices serially, <0 on error. */
+static int decode_slices_parallel(HEVCContext *s, const HEVCLayerContext *l,
+                                  unsigned nb)
+{
+    const HEVCPPS *const pps = s->pps;
+    const HEVCSPS *const sps = pps->sps;
+    const int ctb_size = 1 << sps->log2_ctb_size;
+    HEVCLocalContext *lc;
+    int *end_ts;
+    int ret;
+
+    for (unsigned i = 0; i < nb; i++) {
+        HEVCTileSlice *const sl = &s->tile_slices[i];
+        const uint8_t *data;
+        size_t size;
+
+        if (sl->start_ts < 0 || sl->start_ts >= sps->ctb_size ||
+            tile_slice_payload(sl, &data, &size) < 0)
+            return 0;
+
+        if (i) {
+            if (sl->start_ts <= s->tile_slices[i - 1].start_ts)
+                return 0;
+            s->tile_slices[i - 1].end_ts = sl->start_ts;
+        }
+    }
+    s->tile_slices[nb - 1].end_ts = sps->ctb_size;
+
+    ret = alloc_local_ctxs(s);
+    if (ret < 0)
+        return ret;
+    lc = &s->local_ctx[0];
+
+    end_ts = av_calloc(nb, sizeof(*end_ts));
+    if (!end_ts)
+        return AVERROR(ENOMEM);
+
+    s->avctx->execute2(s->avctx, hls_decode_entry_slice, s->local_ctx, end_ts, nb);
+
+    for (unsigned i = 0; i < s->nb_local_ctx; i++)
+        s->local_ctx[i].slice_bs_defer = 0;
+
+    for (unsigned i = 0; i < nb; i++) {
+        const HEVCTileSlice *const sl = &s->tile_slices[i];
+
+        if (end_ts[i] < 0) {
+            if (end_ts[i] != AVERROR_INVALIDDATA ||
+                (s->avctx->err_recognition & AV_EF_EXPLODE)) {
+                ret = end_ts[i];
+                goto end;
+            }
+            av_log(s->avctx, AV_LOG_WARNING,
+                   "Skipping invalid undecodable slice %u\n", i);
+            end_ts[i] = sl->start_ts;
+        }
+
+        for (int ts = end_ts[i]; ts < sl->end_ts; ts++)
+            l->tab_slice_address[pps->ctb_addr_ts_to_rs[ts]] = -1;
+    }
+
+    for (unsigned i = 0; i < nb; i++) {
+        const HEVCTileSlice *const sl = &s->tile_slices[i];
+
+        if (sl->sh.disable_deblocking_filter_flag ||
+            !sl->sh.slice_loop_filter_across_slices_enabled_flag)
+            continue;
+
+        bind_slice_ctx(lc, &sl->sh, sl->rpl, sl->collocated_ref);
+
+        for (int ts = sl->start_ts; ts < end_ts[i]; ts++) {
+            const int rs    = pps->ctb_addr_ts_to_rs[ts];
+            const int x_ctb = (rs % sps->ctb_width) << sps->log2_ctb_size;
+            const int y_ctb = (rs / sps->ctb_width) << sps->log2_ctb_size;
+            unsigned edges = 0;
+
+            if (y_ctb > 0 && l->tab_slice_address[rs - sps->ctb_width] >= 0)
+                edges |= BOUNDARY_UPPER_SLICE;
+            if (x_ctb > 0 && l->tab_slice_address[rs - 1] >= 0)
+                edges |= BOUNDARY_LEFT_SLICE;
+
+            hls_decode_neighbour(lc, l, pps, sps, x_ctb, y_ctb, ts);
+            ff_hevc_ctb_edge_bs(lc, l, pps, x_ctb, y_ctb, edges);
+        }
+    }
+
+    for (unsigned i = 0; i < nb; i++) {
+        const HEVCTileSlice *const sl = &s->tile_slices[i];
+
+        bind_slice_ctx(lc, &sl->sh, sl->rpl, sl->collocated_ref);
+
+        for (int ts = sl->start_ts; ts < end_ts[i]; ts++) {
+            const int rs    = pps->ctb_addr_ts_to_rs[ts];
+            const int x_ctb = (rs % sps->ctb_width) << sps->log2_ctb_size;
+            const int y_ctb = (rs / sps->ctb_width) << sps->log2_ctb_size;
+
+            ff_hevc_hls_filters(lc, l, pps, x_ctb, y_ctb, ctb_size);
+        }
+    }
+
+    if (end_ts[nb - 1] == sps->ctb_size)
+        finish_last_ctb_filter(s, l, lc,
+                               (sps->ctb_width  - 1) << sps->log2_ctb_size,
+                               (sps->ctb_height - 1) << sps->log2_ctb_size);
+
+    ret = 1;
+end:
+    av_free(end_ts);
+    return ret;
+}
+
+/* If picture_complete, no more slices follow and the deferred ones are
+ * decoded in row major order when build_tile_streams() accepts them.
+ * Otherwise decode them in their original order. Under slice threading, the
+ * deferred slices of an untiled picture are decoded in parallel instead.
+ */
+static int decode_deferred_tile_slices(HEVCContext *s, int picture_complete)
+{
+    const HEVCPPS   *const pps = s->pps;
+    const HEVCSPS   *const sps = pps ? pps->sps : NULL;
+    const HEVCLayerContext *const l = &s->layers[s->tile_slices_layer];
+    const unsigned nb = s->nb_tile_slices;
+    int interleave = 0, ret;
+
+    s->nb_tile_slices = 0;
+
+    if (!nb)
+        return 0;
+
+    /* Drop slices of another frame rather than decode them into this one */
+    if (!pps || !sps || !s->cur_frame || s->cur_frame != s->tile_slices_frame) {
+        av_log(s->avctx, AV_LOG_WARNING,
+               "Dropping %u deferred tile slice(s) of a stale picture\n", nb);
+        return 0;
+    }
+
+    if (picture_complete && nb > 1 && slice_threads_wanted(s, pps)) {
+        ret = decode_slices_parallel(s, l, nb);
+        if (ret)
+            return ret < 0 ? ret : 0;
+    }
+
+    if (picture_complete) {
+        interleave = build_tile_streams(s, nb);
+        if (interleave < 0)
+            return interleave;
+    }
+
+    if (interleave) {
+        ret = alloc_substreams(s, pps->num_tile_columns);
+        if (ret < 0)
+            return ret;
+
+        return decode_tiles_row_major(s, l, s->tile_streams);
+    }
+
+    for (unsigned i = 0; i < nb; i++) {
+        const HEVCTileSlice *const sl = &s->tile_slices[i];
+        HEVCLocalContext *const lc = &s->local_ctx[0];
+        const uint8_t *data;
+        size_t size;
+        int more_data = 1;
+        int x_ctb = 0, y_ctb = 0;
+
+        if (tile_slice_payload(sl, &data, &size) < 0)
+            continue;
+
+        bind_slice_ctx(lc, &sl->sh, sl->rpl, sl->collocated_ref);
+        substream_load(&lc->sub, data, size, sl->qp_y_seed);
+
+        for (int ts = sl->start_ts; more_data > 0 && ts < sps->ctb_size; ts++) {
+            int rs = pps->ctb_addr_ts_to_rs[ts];
+
+            x_ctb = (rs % sps->ctb_width) << sps->log2_ctb_size;
+            y_ctb = (rs / sps->ctb_width) << sps->log2_ctb_size;
+
+            more_data = decode_ctb(s, l, lc, rs);
+            if (more_data < 0)
+                return more_data;
+        }
+
+        finish_last_ctb_filter(s, l, lc, x_ctb, y_ctb);
+    }
+
+    return 0;
+}
+
+static int hls_slice_data_wpp(HEVCContext *s, const H2645NAL *nal)
+{
+    const HEVCPPS *const pps = s->pps;
+    const HEVCSPS *const sps = pps->sps;
+    int *ret;
+    int res = 0;
+
+    if (s->sh.slice_ctb_addr_rs + s->sh.num_entry_point_offsets * (int64_t)sps->ctb_width >= sps->ctb_width * (int64_t)sps->ctb_height) {
+        av_log(s->avctx, AV_LOG_ERROR, "WPP ctb addresses are wrong (%d %d %d %d)\n",
+            s->sh.slice_ctb_addr_rs, s->sh.num_entry_point_offsets,
+            sps->ctb_width, sps->ctb_height
+        );
+        return AVERROR_INVALIDDATA;
+    }
+
+    res = alloc_local_ctxs(s);
+    if (res < 0)
+        return res;
+
+    res = slice_substreams_init(s, nal);
+    if (res < 0)
+        return res;
+
+    for (unsigned i = 1; i < s->nb_local_ctx; i++) {
+        s->local_ctx[i].sub.first_qp_group = 1;
+        s->local_ctx[i].sub.qp_y = s->local_ctx[0].sub.qp_y;
+        bind_current_slice(s, &s->local_ctx[i]);
     }
 
     atomic_store(&s->wpp_err, 0);
@@ -3014,11 +3712,131 @@ static int hls_slice_data_wpp(HEVCContext *s, const H2645NAL *nal)
     if (pps->entropy_coding_sync_enabled_flag)
         s->avctx->execute2(s->avctx, hls_decode_entry_wpp, s->local_ctx, ret, s->sh.num_entry_point_offsets + 1);
 
-    for (i = 0; i <= s->sh.num_entry_point_offsets; i++)
+    for (int i = 0; i <= s->sh.num_entry_point_offsets; i++)
         res += ret[i];
 
     av_free(ret);
     return res;
+}
+
+static int hls_decode_entry_tile(AVCodecContext *avctx, void *hevc_lclist,
+                                 int job, int thread)
+{
+    HEVCLocalContext *lc = &((HEVCLocalContext*)hevc_lclist)[thread];
+    const HEVCContext *const s = lc->parent;
+    const HEVCLayerContext *const l = &s->layers[s->cur_layer];
+    const HEVCPPS   *const pps = s->pps;
+    const HEVCSPS   *const sps = pps->sps;
+    /* the slice covers every tile, so job and tile are the same index */
+    int ctb_addr_ts = pps->ctb_addr_rs_to_ts[pps->row_bd[job / pps->num_tile_columns] * sps->ctb_width +
+                                             pps->col_bd[job % pps->num_tile_columns]];
+    int more_data = 1, ret;
+
+    /* Substream of this tile, opened at its first CTB */
+    lc->sub.data   = s->data + lc->sh->offset[job];
+    lc->sub.size   = lc->sh->size[job];
+    lc->sub.opened = 0;
+
+    lc->tile_bs_defer       = 1;
+    lc->sub.cu_qp_offset_cb = 0;
+    lc->sub.cu_qp_offset_cr = 0;
+    /* hls_decode_neighbour() skips this for the first CTB of the picture */
+    lc->end_of_tiles_x     = pps->col_bd[job % pps->num_tile_columns + 1] << sps->log2_ctb_size;
+
+    while (more_data && ctb_addr_ts < sps->ctb_size &&
+           pps->tile_id[ctb_addr_ts] == job) {
+        int ctb_addr_rs = pps->ctb_addr_ts_to_rs[ctb_addr_ts];
+        int x_ctb = (ctb_addr_rs % sps->ctb_width) << sps->log2_ctb_size;
+        int y_ctb = (ctb_addr_rs / sps->ctb_width) << sps->log2_ctb_size;
+
+        hls_decode_neighbour(lc, l, pps, sps, x_ctb, y_ctb, ctb_addr_ts);
+
+        ret = ff_hevc_cabac_init(lc, pps, ctb_addr_ts);
+        if (ret < 0)
+            return ret;
+
+        hls_sao_param(lc, l, pps, sps,
+                      x_ctb >> sps->log2_ctb_size, y_ctb >> sps->log2_ctb_size);
+
+        l->deblock[ctb_addr_rs].beta_offset = lc->sh->beta_offset;
+        l->deblock[ctb_addr_rs].tc_offset   = lc->sh->tc_offset;
+        l->filter_slice_edges[ctb_addr_rs]  = lc->sh->slice_loop_filter_across_slices_enabled_flag;
+
+        more_data = hls_coding_quadtree(lc, l, pps, sps, x_ctb, y_ctb, sps->log2_ctb_size, 0);
+        if (more_data < 0)
+            return more_data;
+        ctb_addr_ts++;
+    }
+    return ctb_addr_ts;
+}
+
+static int hls_slice_data_tiles(HEVCContext *s, const H2645NAL *nal)
+{
+    const HEVCPPS *const pps = s->pps;
+    const HEVCSPS *const sps = pps->sps;
+    const HEVCLayerContext *const l = &s->layers[s->cur_layer];
+    const int ctb_size  = 1 << sps->log2_ctb_size;
+    const int nb_tiles  = s->sh.num_entry_point_offsets + 1;
+    const int start_ts  = pps->ctb_addr_rs_to_ts[s->sh.slice_ctb_addr_rs];
+    int res = 0, ctb_addr_ts, x_ctb = 0, y_ctb = 0;
+    int *ret;
+
+    res = alloc_local_ctxs(s);
+    if (res < 0)
+        return res;
+
+    res = slice_substreams_init(s, nal);
+    if (res < 0)
+        return res;
+
+    for (unsigned i = 1; i < s->nb_local_ctx; i++) {
+        s->local_ctx[i].sub.first_qp_group = 1;
+        s->local_ctx[i].sub.qp_y           = s->local_ctx[0].sub.qp_y;
+        bind_current_slice(s, &s->local_ctx[i]);
+    }
+
+    for (ctb_addr_ts = start_ts; ctb_addr_ts < sps->ctb_size; ctb_addr_ts++)
+        l->tab_slice_address[pps->ctb_addr_ts_to_rs[ctb_addr_ts]] = s->sh.slice_addr;
+
+    ret = av_calloc(nb_tiles, sizeof(*ret));
+    if (!ret)
+        return AVERROR(ENOMEM);
+    s->avctx->execute2(s->avctx, hls_decode_entry_tile, s->local_ctx, ret, nb_tiles);
+    for (int i = 0; i < nb_tiles; i++)
+        if (ret[i] < 0)
+            res = ret[i];
+    av_free(ret);
+
+    for (unsigned i = 0; i < s->nb_local_ctx; i++)
+        s->local_ctx[i].tile_bs_defer = 0;
+
+    if (res < 0)
+        return res;
+
+    if (pps->loop_filter_across_tiles_enabled_flag &&
+        !s->sh.disable_deblocking_filter_flag) {
+        for (ctb_addr_ts = start_ts; ctb_addr_ts < sps->ctb_size; ctb_addr_ts++) {
+            int ctb_addr_rs = pps->ctb_addr_ts_to_rs[ctb_addr_ts];
+            x_ctb = (ctb_addr_rs % sps->ctb_width) << sps->log2_ctb_size;
+            y_ctb = (ctb_addr_rs / sps->ctb_width) << sps->log2_ctb_size;
+            hls_decode_neighbour(&s->local_ctx[0], l, pps, sps, x_ctb, y_ctb, ctb_addr_ts);
+            if (s->local_ctx[0].boundary_flags & (BOUNDARY_LEFT_TILE | BOUNDARY_UPPER_TILE))
+                ff_hevc_ctb_edge_bs(&s->local_ctx[0], l, pps, x_ctb, y_ctb,
+                                    BOUNDARY_LEFT_TILE | BOUNDARY_UPPER_TILE);
+        }
+    }
+
+    for (ctb_addr_ts = start_ts; ctb_addr_ts < sps->ctb_size; ctb_addr_ts++) {
+        int ctb_addr_rs = pps->ctb_addr_ts_to_rs[ctb_addr_ts];
+        x_ctb = (ctb_addr_rs % sps->ctb_width) << sps->log2_ctb_size;
+        y_ctb = (ctb_addr_rs / sps->ctb_width) << sps->log2_ctb_size;
+        hls_decode_neighbour(&s->local_ctx[0], l, pps, sps, x_ctb, y_ctb, ctb_addr_ts);
+        ff_hevc_hls_filters(&s->local_ctx[0], l, pps, x_ctb, y_ctb, ctb_size);
+    }
+    if (x_ctb + ctb_size >= sps->width && y_ctb + ctb_size >= sps->height)
+        ff_hevc_hls_filter(&s->local_ctx[0], l, pps, x_ctb, y_ctb, ctb_size);
+
+    return sps->ctb_size;
 }
 
 static int decode_slice_data(HEVCContext *s, const HEVCLayerContext *l,
@@ -3026,6 +3844,14 @@ static int decode_slice_data(HEVCContext *s, const HEVCLayerContext *l,
 {
     const HEVCPPS *pps = s->pps;
     int ret;
+
+    /* Not deferrable: flush what was collected first, ahead of the dependent
+     * slice check and the QP initialization below. */
+    if (s->nb_tile_slices && !slice_is_deferrable(s)) {
+        ret = decode_deferred_tile_slices(s, 0);
+        if (ret < 0)
+            return ret;
+    }
 
     if (!s->sh.first_slice_in_pic_flag)
         s->slice_idx += !s->sh.dependent_slice_segment_flag;
@@ -3044,7 +3870,10 @@ static int decode_slice_data(HEVCContext *s, const HEVCLayerContext *l,
     if (s->avctx->hwaccel)
         return FF_HW_CALL(s->avctx, decode_slice, nal->raw_data, nal->raw_size);
 
-    if (s->avctx->profile == AV_PROFILE_HEVC_SCC) {
+    if (ff_decode_skip_all_pixels(s->avctx))
+        return 0;
+
+    if (s->avctx->profile == AV_PROFILE_HEVC_SCC || pps->pps_curr_pic_ref_enabled_flag) {
         av_log(s->avctx, AV_LOG_ERROR,
                "SCC profile is not yet implemented in hevc native decoder.\n");
         return AVERROR_PATCHWELCOME;
@@ -3059,18 +3888,44 @@ static int decode_slice_data(HEVCContext *s, const HEVCLayerContext *l,
         }
     }
 
-    s->local_ctx[0].first_qp_group = !s->sh.dependent_slice_segment_flag;
+    /* All decoding paths below read the slice state from lc */
+    bind_current_slice(s, &s->local_ctx[0]);
+
+    s->local_ctx[0].sub.first_qp_group = !s->sh.dependent_slice_segment_flag;
+    if (!s->sh.dependent_slice_segment_flag)
+        s->local_ctx[0].sub.qPy_pred = s->sh.slice_qp;
 
     if (!pps->cu_qp_delta_enabled_flag)
-        s->local_ctx[0].qp_y = s->sh.slice_qp;
+        s->local_ctx[0].sub.qp_y = s->sh.slice_qp;
 
-    s->local_ctx[0].tu.cu_qp_offset_cb = 0;
-    s->local_ctx[0].tu.cu_qp_offset_cr = 0;
+    s->local_ctx[0].sub.cu_qp_offset_cb = 0;
+    s->local_ctx[0].sub.cu_qp_offset_cr = 0;
 
     if (s->avctx->active_thread_type == FF_THREAD_SLICE  &&
         s->sh.num_entry_point_offsets > 0                &&
+        s->sh.slice_ctb_addr_rs % pps->sps->ctb_width == 0 &&
         pps->num_tile_rows == 1 && pps->num_tile_columns == 1)
         return hls_slice_data_wpp(s, nal);
+
+    if (s->avctx->active_thread_type == FF_THREAD_SLICE  &&
+        s->sh.num_entry_point_offsets > 0                &&
+        pps->tiles_enabled_flag                          &&
+        !pps->entropy_coding_sync_enabled_flag           &&
+        !pps->constrained_intra_pred_flag                &&
+        s->sh.first_slice_in_pic_flag                    &&
+        s->sh.num_entry_point_offsets + 1 == pps->num_tile_rows * pps->num_tile_columns)
+        return hls_slice_data_tiles(s, nal);
+
+    ret = defer_tile_slice(s, nal);
+    if (ret)
+        return ret < 0 ? ret : 0;
+
+    if (tile_interleave_wanted(s, pps)                   &&
+        s->sh.first_slice_in_pic_flag                    &&
+        !s->sh.dependent_slice_segment_flag              &&
+        s->sh.num_entry_point_offsets ==
+            pps->num_tile_columns * pps->num_tile_rows - 1)
+        return hls_decode_entry_tiles(s, nal);
 
     return hls_decode_entry(s, gb);
 }
@@ -3128,12 +3983,22 @@ static int set_side_data(HEVCContext *s)
         s->sei.timecode.num_clock_ts = 0;
     }
 
-    if (s->sei.common.dynamic_hdr_plus.info) {
-        AVBufferRef *info_ref = av_buffer_ref(s->sei.common.dynamic_hdr_plus.info);
+    if (s->sei.common.itut_t35.hdr_plus) {
+        AVBufferRef *info_ref = av_buffer_ref(s->sei.common.itut_t35.hdr_plus);
         if (!info_ref)
             return AVERROR(ENOMEM);
 
         ret = ff_frame_new_side_data_from_buf(s->avctx, out, AV_FRAME_DATA_DYNAMIC_HDR_PLUS, &info_ref);
+        if (ret < 0)
+            return ret;
+    }
+
+    if (s->sei.common.itut_t35.hdr_smpte2094_app5) {
+        AVBufferRef *info_ref = av_buffer_ref(s->sei.common.itut_t35.hdr_smpte2094_app5);
+        if (!info_ref)
+            return AVERROR(ENOMEM);
+
+        ret = ff_frame_new_side_data_from_buf(s->avctx, out, AV_FRAME_DATA_DYNAMIC_HDR_SMPTE_2094_APP5, &info_ref);
         if (ret < 0)
             return ret;
     }
@@ -3149,10 +4014,10 @@ static int set_side_data(HEVCContext *s)
     if ((ret = ff_dovi_attach_side_data(&s->dovi_ctx, out)) < 0)
         return ret;
 
-    if (s->sei.common.dynamic_hdr_vivid.info) {
+    if (s->sei.common.itut_t35.hdr_vivid) {
         if (!av_frame_side_data_add(&out->side_data, &out->nb_side_data,
                                     AV_FRAME_DATA_DYNAMIC_HDR_VIVID,
-                                    &s->sei.common.dynamic_hdr_vivid.info,
+                                    &s->sei.common.itut_t35.hdr_vivid,
                                     AV_FRAME_SIDE_DATA_FLAG_NEW_REF))
             return AVERROR(ENOMEM);
     }
@@ -3192,6 +4057,7 @@ static int find_finish_setup_nal(const HEVCContext *s)
         case HEVC_NAL_RASL_R:
             if (!get_bits1(&gb)) // first_slice_segment_in_pic_flag
                 continue;
+            av_fallthrough;
         case HEVC_NAL_VPS:
         case HEVC_NAL_SPS:
         case HEVC_NAL_PPS:
@@ -3201,6 +4067,19 @@ static int find_finish_setup_nal(const HEVCContext *s)
     }
 
     return nal_idx;
+}
+
+/* 8.3.1: whether the current picture is a candidate for prevTid0Pic */
+static int is_prev_tid0_pic(const HEVCContext *s)
+{
+    return s->temporal_id == 0 &&
+           s->nal_unit_type != HEVC_NAL_TRAIL_N &&
+           s->nal_unit_type != HEVC_NAL_TSA_N   &&
+           s->nal_unit_type != HEVC_NAL_STSA_N  &&
+           s->nal_unit_type != HEVC_NAL_RADL_N  &&
+           s->nal_unit_type != HEVC_NAL_RADL_R  &&
+           s->nal_unit_type != HEVC_NAL_RASL_N  &&
+           s->nal_unit_type != HEVC_NAL_RASL_R;
 }
 
 static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
@@ -3219,6 +4098,11 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
     if (sps->vps != s->vps && l != &s->layers[0]) {
         av_log(s->avctx, AV_LOG_ERROR, "VPS changed in a non-base layer\n");
         set_sps(s, l, NULL);
+        return AVERROR_INVALIDDATA;
+    }
+
+    if (l != &s->layers[0] && ff_hevc_is_alpha_video(s) && !s->layers[0].cur_frame) {
+        av_log(s->avctx, AV_LOG_ERROR, "Alpha layer frame without a base layer frame\n");
         return AVERROR_INVALIDDATA;
     }
 
@@ -3255,6 +4139,9 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
                        "Base/non-base layer SPS have unsupported parameter combination\n");
                 return AVERROR(ENOSYS);
             }
+        } else {
+            for (int i = 1; i < FF_ARRAY_ELEMS(s->layers); i++)
+                set_sps(s, &s->layers[i], NULL);
         }
 
         ff_hevc_clear_refs(l);
@@ -3304,14 +4191,7 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
     }
 
     /* 8.3.1 */
-    if (s->temporal_id == 0 &&
-        s->nal_unit_type != HEVC_NAL_TRAIL_N &&
-        s->nal_unit_type != HEVC_NAL_TSA_N   &&
-        s->nal_unit_type != HEVC_NAL_STSA_N  &&
-        s->nal_unit_type != HEVC_NAL_RADL_N  &&
-        s->nal_unit_type != HEVC_NAL_RADL_R  &&
-        s->nal_unit_type != HEVC_NAL_RASL_N  &&
-        s->nal_unit_type != HEVC_NAL_RASL_R)
+    if (is_prev_tid0_pic(s))
         s->poc_tid0 = s->poc;
 
     if (pps->tiles_enabled_flag)
@@ -3327,6 +4207,7 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
     ret = export_stream_params_from_sei(s);
     if (ret < 0)
         return ret;
+    s->sei.common.alternative_transfer.present = 0;
 
     ret = ff_hevc_set_new_ref(s, l, s->poc);
     if (ret < 0)
@@ -3345,8 +4226,9 @@ static int hevc_frame_start(HEVCContext *s, HEVCLayerContext *l,
 
     s->cur_frame->needs_fg = ((s->sei.common.film_grain_characteristics &&
                                s->sei.common.film_grain_characteristics->present) ||
-                              s->sei.common.aom_film_grain.enable) &&
+                              s->sei.common.itut_t35.aom_film_grain.enable) &&
         !(s->avctx->export_side_data & AV_CODEC_EXPORT_DATA_FILM_GRAIN) &&
+        !ff_decode_skip_all_pixels(s->avctx) &&
         !s->avctx->hwaccel;
 
     ret = set_side_data(s);
@@ -3408,7 +4290,6 @@ fail:
         ff_hevc_unref_frame(l->cur_frame, ~0);
     l->cur_frame = NULL;
     s->cur_frame = s->collocated_ref = NULL;
-    s->slice_initialized = 0;
     return ret;
 }
 
@@ -3485,7 +4366,7 @@ static int hevc_frame_end(HEVCContext *s, HEVCLayerContext *l)
 {
     HEVCFrame *out = l->cur_frame;
     const AVFilmGrainParams *fgp;
-    av_unused int ret;
+    int ret;
 
     if (out->needs_fg) {
         av_assert0(out->frame_grain->buf[0]);
@@ -3495,14 +4376,16 @@ static int hevc_frame_end(HEVCContext *s, HEVCLayerContext *l)
             av_assert0(0);
             return AVERROR_BUG;
         case AV_FILM_GRAIN_PARAMS_H274:
-            ret = ff_h274_apply_film_grain(out->frame_grain, out->f,
-                                           &s->h274db, fgp);
+            ret = ff_h274_apply_film_grain(out->frame_grain, out->f, fgp);
             break;
         case AV_FILM_GRAIN_PARAMS_AV1:
             ret = ff_aom_apply_film_grain(out->frame_grain, out->f, fgp);
             break;
         }
-        av_assert1(ret >= 0);
+        if (ret < 0) {
+            out->needs_fg = 0;
+            return ret;
+        }
     }
 
     if (s->avctx->hwaccel) {
@@ -3541,10 +4424,17 @@ static int decode_slice(HEVCContext *s, unsigned nal_idx, GetBitContext *gb)
         (s->nuh_layer_id > 0 && !(s->layers_active_decode & (1 << layer_idx))))
         return 0;
 
+    // the first slice of this picture was skipped, so drop the remaining
+    // slices before parsing, the context is stale for them
+    if (s->skipping_frame && !show_bits1(gb))
+        return 0;
+
     ret = hls_slice_header(&s->sh, s, gb);
+    // Once hls_slice_header has been called, the context is inconsistent with the slice header
+    // until the context is reinitialized according to the contents of the new slice header
+    // at the start of decode_slice_data.
+    s->slice_initialized = 0;
     if (ret < 0) {
-        // hls_slice_header() does not cleanup on failure thus the state now is inconsistant so we cannot use it on depandant slices
-        s->slice_initialized = 0;
         return ret;
     }
 
@@ -3553,7 +4443,24 @@ static int decode_slice(HEVCContext *s, unsigned nal_idx, GetBitContext *gb)
         (s->avctx->skip_frame >= AVDISCARD_NONKEY && !IS_IRAP(s)) ||
         ((s->nal_unit_type == HEVC_NAL_RASL_R || s->nal_unit_type == HEVC_NAL_RASL_N) &&
          s->no_rasl_output_flag)) {
+        if (s->sh.first_slice_in_pic_flag) {
+            s->skipping_frame = 1;
+            /* 8.3.1: a skipped picture can still be prevTid0Pic */
+            if (s->nuh_layer_id == 0 && is_prev_tid0_pic(s))
+                s->poc_tid0 = s->sh.poc;
+        }
         return 0;
+    }
+    if (s->sh.first_slice_in_pic_flag)
+        s->skipping_frame = 0;
+
+    /* Flush deferred slices of the previous picture before hevc_frame_start()
+     * replaces s->pps/poc/cur_frame and before the layer switch below marks
+     * that frame as done. */
+    if (s->nb_tile_slices && s->sh.first_slice_in_pic_flag) {
+        ret = decode_deferred_tile_slices(s, 1);
+        if (ret < 0)
+            return ret;
     }
 
     // switching to a new layer, mark previous layer's frame (if any) as done
@@ -3574,7 +4481,7 @@ static int decode_slice(HEVCContext *s, unsigned nal_idx, GetBitContext *gb)
         ret = hevc_frame_start(s, l, nal_idx);
         if (ret < 0)
             return ret;
-    } else if (!l->cur_frame) {
+    } else if (!l->cur_frame || l->cur_frame != s->cur_frame) {
         av_log(s->avctx, AV_LOG_ERROR, "First slice in a frame missing.\n");
         return AVERROR_INVALIDDATA;
     }
@@ -3662,10 +4569,11 @@ static int decode_nal_unit(HEVCContext *s, unsigned nal_idx)
     case HEVC_NAL_EOB_NUT:
     case HEVC_NAL_AUD:
     case HEVC_NAL_FD_NUT:
-    case HEVC_NAL_UNSPEC62:
+    case HEVC_NAL_UNSPEC62: // Dolby Vision RPU
+    case HEVC_NAL_UNSPEC63: // Dolby Vision EL
         break;
     default:
-        av_log(s->avctx, AV_LOG_INFO,
+        av_log(s->avctx, AV_LOG_VERBOSE,
                "Skipping NAL unit %d\n", s->nal_unit_type);
     }
 
@@ -3686,10 +4594,47 @@ static void decode_reset_recovery_point(HEVCContext *s)
     s->sei.recovery_point.has_recovery_poc = 0;
 }
 
+static int export_stream_params_from_slice(HEVCContext *s, const H2645NAL *nal)
+{
+    GetBitContext gb = nal->gb;
+    const HEVCSPS *sps;
+    const HEVCVPS *vps;
+    unsigned pps_id;
+
+    int is_slice = nal->type <= HEVC_NAL_RASL_R ||
+                   (nal->type >= HEVC_NAL_BLA_W_LP &&
+                    nal->type <= HEVC_NAL_CRA_NUT);
+
+    if (!is_slice || nal->nuh_layer_id)
+        return 0;
+
+    skip_bits1(&gb); // first_slice_segment_in_pic_flag
+    if (nal->type >= HEVC_NAL_BLA_W_LP)
+        skip_bits1(&gb); // no_output_of_prior_pics_flag
+    pps_id = get_ue_golomb_long(&gb);
+    if (pps_id >= HEVC_MAX_PPS_COUNT || !s->ps.pps_list[pps_id])
+        return 0;
+    sps = s->ps.pps_list[pps_id]->sps;
+    vps = sps->vps;
+
+    export_stream_params(s, sps);
+
+    if (vps->nb_layers == 2 && vps->layer_id_in_nuh[1] &&
+        vps->scalability_mask_flag & HEVC_SCALABILITY_AUXILIARY) {
+        enum AVPixelFormat alpha_fmt = map_to_alpha_format(s, sps->pix_fmt);
+
+        if (alpha_fmt != AV_PIX_FMT_NONE)
+            s->avctx->pix_fmt = alpha_fmt;
+    }
+
+    return 1;
+}
+
 static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
 {
-    int i, ret = 0;
+    int ret = 0;
     int eos_at_start = 1;
+    int params_exported = 0;
     int flags = (H2645_FLAG_IS_NALFF * !!s->is_nalff) | H2645_FLAG_SMALL_PADDING;
 
     s->cur_frame = s->collocated_ref = NULL;
@@ -3704,6 +4649,15 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
         l->cur_frame = NULL;
     }
 
+    /* Deferred slices point into s->pkt, which the split below reuses. A
+     * picture never spans packets, so this only drops leftovers. */
+    if (s->nb_tile_slices) {
+        av_log(s->avctx, AV_LOG_WARNING,
+               "Discarding %u deferred tile slice(s) left from the previous packet\n",
+               s->nb_tile_slices);
+        s->nb_tile_slices = 0;
+    }
+
     /* split the input packet into NAL units, so we know the upper bound on the
      * number of slices in the frame */
     ret = ff_h2645_packet_split(&s->pkt, buf, length, s->avctx,
@@ -3714,7 +4668,7 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
         return ret;
     }
 
-    for (i = 0; i < s->pkt.nb_nals; i++) {
+    for (int i = 0; i < s->pkt.nb_nals; i++) {
         if (s->pkt.nals[i].type == HEVC_NAL_EOB_NUT ||
             s->pkt.nals[i].type == HEVC_NAL_EOS_NUT) {
             if (eos_at_start) {
@@ -3734,23 +4688,31 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
      * Dolby Vision RPUs masquerade as unregistered NALs of type 62.
      *
      * We have to do this check here an create the rpu buffer, since RPUs are appended
-     * to the end of an AU; they are the last non-EOB/EOS NAL in the AU.
+     * to the end of an AU; they are normally the last non-EOB/EOS NAL in the AU.
      */
-    if (s->pkt.nb_nals > 1 && s->pkt.nals[s->pkt.nb_nals - 1].type == HEVC_NAL_UNSPEC62 &&
-        s->pkt.nals[s->pkt.nb_nals - 1].size > 2 && !s->pkt.nals[s->pkt.nb_nals - 1].nuh_layer_id
-        && !s->pkt.nals[s->pkt.nb_nals - 1].temporal_id) {
-        H2645NAL *nal = &s->pkt.nals[s->pkt.nb_nals - 1];
+    H2645NAL *rpu_nal = NULL;
+    for (int i = s->pkt.nb_nals - 1; i > 0 ; i--) {
+        if (s->pkt.nals[i].type == HEVC_NAL_UNSPEC62 && s->pkt.nals[i].size > 2
+            && !s->pkt.nals[i].nuh_layer_id && !s->pkt.nals[i].temporal_id) {
+                rpu_nal = &s->pkt.nals[i];
+                break;
+        }
+    }
+
+    if (rpu_nal) {
         if (s->rpu_buf) {
             av_buffer_unref(&s->rpu_buf);
             av_log(s->avctx, AV_LOG_WARNING, "Multiple Dolby Vision RPUs found in one AU. Skipping previous.\n");
         }
 
-        s->rpu_buf = av_buffer_alloc(nal->raw_size - 2);
-        if (!s->rpu_buf)
-            return AVERROR(ENOMEM);
-        memcpy(s->rpu_buf->data, nal->raw_data + 2, nal->raw_size - 2);
+        s->rpu_buf = av_buffer_alloc(rpu_nal->raw_size - 2);
+        if (!s->rpu_buf) {
+            ret = AVERROR(ENOMEM);
+            goto fail;
+        }
+        memcpy(s->rpu_buf->data, rpu_nal->raw_data + 2, rpu_nal->raw_size - 2);
 
-        ret = ff_dovi_rpu_parse(&s->dovi_ctx, nal->data + 2, nal->size - 2,
+        ret = ff_dovi_rpu_parse(&s->dovi_ctx, rpu_nal->data + 2, rpu_nal->size - 2,
                                 s->avctx->err_recognition);
         if (ret < 0) {
             av_buffer_unref(&s->rpu_buf);
@@ -3760,11 +4722,24 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
     }
 
     /* decode the NAL units */
-    for (i = 0; i < s->pkt.nb_nals; i++) {
+    for (int i = 0; i < s->pkt.nb_nals; i++) {
         H2645NAL *nal = &s->pkt.nals[i];
 
-        if (s->avctx->skip_frame >= AVDISCARD_ALL ||
-            (s->avctx->skip_frame >= AVDISCARD_NONREF && ff_hevc_nal_is_nonref(nal->type)))
+        if (s->avctx->skip_frame >= AVDISCARD_ALL) {
+            switch (nal->type) {
+            case HEVC_NAL_VPS:
+            case HEVC_NAL_SPS:
+            case HEVC_NAL_PPS:
+            case HEVC_NAL_SEI_PREFIX:
+            case HEVC_NAL_SEI_SUFFIX:
+                break;
+            default:
+                if (!s->layers[0].sps && !params_exported)
+                    params_exported = export_stream_params_from_slice(s, nal);
+                continue;
+            }
+        } else if (s->avctx->skip_frame >= AVDISCARD_NONREF &&
+                   ff_hevc_nal_is_nonref(nal->type))
             continue;
 
         ret = decode_nal_unit(s, i);
@@ -3775,7 +4750,21 @@ static int decode_nal_units(HEVCContext *s, const uint8_t *buf, int length)
         }
     }
 
+    if (params_exported) {
+        ret = export_stream_params_from_sei(s);
+        if (ret < 0)
+            goto fail;
+    }
+
 fail:
+    /* A picture never spans packets, so it is complete here */
+    if (s->nb_tile_slices) {
+        int fret = decode_deferred_tile_slices(s, 1);
+
+        if (ret >= 0)
+            ret = fret;
+    }
+
     for (int i = 0; i < FF_ARRAY_ELEMS(s->layers); i++) {
         HEVCLayerContext *l = &s->layers[i];
 
@@ -3955,6 +4944,10 @@ static av_cold int hevc_decode_free(AVCodecContext *avctx)
     av_freep(&s->sh.size);
 
     av_freep(&s->local_ctx);
+    av_freep(&s->tile_slices);
+    av_freep(&s->tile_segments);
+    av_freep(&s->tile_streams);
+    av_freep(&s->substreams);
 
     ff_h2645_packet_uninit(&s->pkt);
 
@@ -4047,6 +5040,7 @@ static int hevc_update_thread_context(AVCodecContext *dst,
     s->poc_tid0   = s0->poc_tid0;
     s->eos        = s0->eos;
     s->no_rasl_output_flag = s0->no_rasl_output_flag;
+    s->skipping_frame = s0->skipping_frame;
 
     s->is_nalff        = s0->is_nalff;
     s->nal_length_size = s0->nal_length_size;
@@ -4072,8 +5066,8 @@ static int hevc_update_thread_context(AVCodecContext *dst,
     if (ret < 0)
         return ret;
 
-    ret = av_buffer_replace(&s->sei.common.dynamic_hdr_plus.info,
-                            s0->sei.common.dynamic_hdr_plus.info);
+    ret = av_buffer_replace(&s->sei.common.itut_t35.hdr_plus,
+                            s0->sei.common.itut_t35.hdr_plus);
     if (ret < 0)
         return ret;
 
@@ -4083,14 +5077,13 @@ static int hevc_update_thread_context(AVCodecContext *dst,
 
     ff_dovi_ctx_replace(&s->dovi_ctx, &s0->dovi_ctx);
 
-    ret = av_buffer_replace(&s->sei.common.dynamic_hdr_vivid.info,
-                            s0->sei.common.dynamic_hdr_vivid.info);
+    ret = av_buffer_replace(&s->sei.common.itut_t35.hdr_vivid,
+                            s0->sei.common.itut_t35.hdr_vivid);
     if (ret < 0)
         return ret;
 
     s->sei.common.frame_packing        = s0->sei.common.frame_packing;
     s->sei.common.display_orientation  = s0->sei.common.display_orientation;
-    s->sei.common.alternative_transfer = s0->sei.common.alternative_transfer;
     s->sei.tdrdi                       = s0->sei.tdrdi;
     s->sei.recovery_point              = s0->sei.recovery_point;
     s->recovery_poc                    = s0->recovery_poc;
@@ -4098,6 +5091,55 @@ static int hevc_update_thread_context(AVCodecContext *dst,
     return 0;
 }
 #endif
+
+static int hevc_sei_to_context(AVCodecContext *avctx, HEVCSEI *sei)
+{
+    int ret;
+
+    if (sei->tdrdi.present) {
+        AVBufferRef *buf;
+        size_t size;
+        AV3DReferenceDisplaysInfo *tdrdi = av_tdrdi_alloc(sei->tdrdi.num_ref_displays, &size);
+
+        if (!tdrdi)
+            return AVERROR(ENOMEM);
+
+        buf = av_buffer_create((uint8_t *)tdrdi, size, NULL, NULL, 0);
+        if (!buf) {
+            av_free(tdrdi);
+            return AVERROR(ENOMEM);
+        }
+
+        tdrdi->prec_ref_display_width = sei->tdrdi.prec_ref_display_width;
+        tdrdi->ref_viewing_distance_flag = sei->tdrdi.ref_viewing_distance_flag;
+        tdrdi->prec_ref_viewing_dist = sei->tdrdi.prec_ref_viewing_dist;
+        tdrdi->num_ref_displays = sei->tdrdi.num_ref_displays;
+        for (int i = 0; i < sei->tdrdi.num_ref_displays; i++) {
+            AV3DReferenceDisplay *display = av_tdrdi_get_display(tdrdi, i);
+
+            display->left_view_id                  = sei->tdrdi.left_view_id[i];
+            display->right_view_id                 = sei->tdrdi.right_view_id[i];
+            display->exponent_ref_display_width    = sei->tdrdi.exponent_ref_display_width[i];
+            display->mantissa_ref_display_width    = sei->tdrdi.mantissa_ref_display_width[i];
+            display->exponent_ref_viewing_distance = sei->tdrdi.exponent_ref_viewing_distance[i];
+            display->mantissa_ref_viewing_distance = sei->tdrdi.mantissa_ref_viewing_distance[i];
+            display->additional_shift_present_flag = sei->tdrdi.additional_shift_present_flag[i];
+            display->num_sample_shift              = sei->tdrdi.num_sample_shift[i];
+        }
+        ret = ff_frame_new_side_data_from_buf_ext(avctx, &avctx->decoded_side_data, &avctx->nb_decoded_side_data,
+                                                  AV_FRAME_DATA_3D_REFERENCE_DISPLAYS, &buf);
+        if (ret < 0) {
+            av_buffer_unref(&buf);
+            return ret;
+        }
+    }
+
+    ret = ff_h2645_sei_to_context(avctx, &sei->common);
+    if (ret < 0)
+        return ret;
+
+    return 0;
+}
 
 static av_cold int hevc_decode_init(AVCodecContext *avctx)
 {
@@ -4122,7 +5164,7 @@ static av_cold int hevc_decode_init(AVCodecContext *avctx)
                 return ret;
             }
 
-            ret = ff_h2645_sei_to_context(avctx, &s->sei.common);
+            ret = hevc_sei_to_context(avctx, &s->sei);
             if (ret < 0)
                 return ret;
         }
@@ -4135,14 +5177,18 @@ static av_cold int hevc_decode_init(AVCodecContext *avctx)
     return 0;
 }
 
-static void hevc_decode_flush(AVCodecContext *avctx)
+static av_cold void hevc_decode_flush(AVCodecContext *avctx)
 {
     HEVCContext *s = avctx->priv_data;
     ff_hevc_flush_dpb(s);
+    av_container_fifo_drain(s->output_fifo, av_container_fifo_can_read(s->output_fifo));
     ff_hevc_reset_sei(&s->sei);
     ff_dovi_ctx_flush(&s->dovi_ctx);
     av_buffer_unref(&s->rpu_buf);
+    s->nb_tile_slices    = 0;
+    s->tile_slices_frame = NULL;
     s->eos = 1;
+    s->skipping_frame = 0;
 
     if (FF_HW_HAS_CB(avctx, flush))
         FF_HW_SIMPLE_CALL(avctx, flush);
@@ -4154,7 +5200,10 @@ static void hevc_decode_flush(AVCodecContext *avctx)
 static const AVOption options[] = {
     { "apply_defdispwin", "Apply default display window from VUI", OFFSET(apply_defdispwin),
         AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, PAR },
-    { "strict-displaywin", "stricly apply default display window size", OFFSET(apply_defdispwin),
+    { "tile_interleave", "Decode tiled pictures in CTB row order to keep frame threading overlapped "
+        "(-1: auto, 0: off, 1: force)", OFFSET(tile_interleave),
+        AV_OPT_TYPE_INT, {.i64 = -1}, -1, 1, PAR },
+    { "strict-displaywin", "strictly apply default display window size", OFFSET(apply_defdispwin),
         AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, PAR },
     { "view_ids", "Array of view IDs that should be decoded and output; a single -1 to decode all views",
         .offset = OFFSET(view_ids), .type = AV_OPT_TYPE_INT | AV_OPT_TYPE_FLAG_ARRAY,
@@ -4194,6 +5243,7 @@ const FFCodec ff_hevc_decoder = {
     .p.capabilities        = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY |
                              AV_CODEC_CAP_SLICE_THREADS | AV_CODEC_CAP_FRAME_THREADS,
     .caps_internal         = FF_CODEC_CAP_EXPORTS_CROPPING |
+                             FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM |
                              FF_CODEC_CAP_USES_PROGRESSFRAMES |
                              FF_CODEC_CAP_INIT_CLEANUP,
     .p.profiles            = NULL_IF_CONFIG_SMALL(ff_hevc_profiles),
@@ -4212,6 +5262,9 @@ const FFCodec ff_hevc_decoder = {
 #endif
 #if CONFIG_HEVC_NVDEC_HWACCEL
                                HWACCEL_NVDEC(hevc),
+#endif
+#if CONFIG_HEVC_NVDEC_CUARRAY_HWACCEL
+                               HWACCEL_NVDEC_CUARRAY(hevc),
 #endif
 #if CONFIG_HEVC_VAAPI_HWACCEL
                                HWACCEL_VAAPI(hevc),

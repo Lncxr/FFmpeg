@@ -24,11 +24,14 @@
 #define AVCODEC_VC1_H
 
 #include "avcodec.h"
+#include "get_bits.h"
 #include "h264chroma.h"
 #include "mpegvideo.h"
 #include "intrax8.h"
 #include "vc1_common.h"
 #include "vc1dsp.h"
+
+#include "libavutil/mem_internal.h"
 
 #define AC_VLC_BITS 9
 
@@ -172,6 +175,7 @@ enum Imode {
  */
 typedef struct VC1Context{
     MpegEncContext s;
+    GetBitContext gb;
     IntraX8Context x8;
     H264ChromaContext h264chroma;
     VC1DSPContext vc1dsp;
@@ -216,6 +220,7 @@ typedef struct VC1Context{
     int profile;          ///< 2 bits, Profile
     int frmrtq_postproc;  ///< 3 bits,
     int bitrtq_postproc;  ///< 5 bits, quantized framerate-based postprocessing strength
+    int loop_filter;
     int max_coded_width, max_coded_height;
     int fastuvmc;         ///< Rounding of qpel vector to hpel ? (not in Simple)
     int extended_mv;      ///< Ext MV in P/B (not in Simple)
@@ -263,7 +268,7 @@ typedef struct VC1Context{
     int codingset2;          ///< index of current table set from 11.8 to use for chroma block decoding
     int pqindex;             ///< raw pqindex used in coding set selection
     int a_avail, c_avail;
-    uint8_t *mb_type_base, *mb_type[3];
+    uint8_t *mb_type_base, *mb_type;
 
 
     /** Luma compensation parameters */
@@ -397,6 +402,10 @@ typedef struct VC1Context{
 
     int parse_only;              ///< Context is used within parser
     int resync_marker;           ///< could this stream contain resync markers
+
+    // FIXME: The 4x4 and 4x8 LASX and 4x8 MSA inverse transform DSP functions
+    // overread the (offsetted) input block, hence the padding.
+    DECLARE_ALIGNED_32(int16_t, blk)[64 + 4 * (HAVE_LASX || HAVE_MSA)];
 } VC1Context;
 
 /**
@@ -409,6 +418,22 @@ typedef struct VC1Context{
 int ff_vc1_decode_sequence_header(AVCodecContext *avctx, VC1Context *v, GetBitContext *gb);
 
 int ff_vc1_decode_entry_point(AVCodecContext *avctx, VC1Context *v, GetBitContext *gb);
+
+/**
+ * Read the sequence and entry point headers carried in VC-1 extradata
+ *
+ * Walks the markers of VC1/WVC1/WVP2 extradata and feeds every sequence header
+ * and entry point it finds to the readers above. Callers decide what an absent
+ * or unreadable header means: the decoder needs both and fails without them,
+ * the parser takes what it gets.
+ *
+ * @param avctx Codec context holding the extradata to read
+ * @param seq_initialized Set to 1 if a sequence header was read
+ * @param ep_initialized Set to 1 if an entry point was read
+ * @return 0 on success, a negative AVERROR on a malformed header
+ */
+int ff_vc1_decode_extradata(AVCodecContext *avctx, VC1Context *v,
+                            int *seq_initialized, int *ep_initialized);
 
 int ff_vc1_parse_frame_header    (VC1Context *v, GetBitContext *gb);
 int ff_vc1_parse_frame_header_adv(VC1Context *v, GetBitContext *gb);

@@ -19,7 +19,6 @@
  */
 
 #include "libavutil/avassert.h"
-#include "libavutil/emms.h"
 #include "libavutil/imgutils.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
@@ -105,6 +104,17 @@ static int var_c(const uint8_t *a, const uint8_t *b, ptrdiff_t s)
     }
 
     return 4 * var; /* match comb scaling */
+}
+
+av_cold void ff_pullup_init_dsp(PullupContext *s)
+{
+    s->diff = diff_c;
+    s->comb = comb_c;
+    s->var  = var_c;
+
+#if ARCH_X86 && HAVE_X86ASM
+    ff_pullup_init_x86(s);
+#endif
 }
 
 static int alloc_metrics(PullupContext *s, PullupField *f)
@@ -204,13 +214,8 @@ static int config_input(AVFilterLink *inlink)
     if (!s->head)
         return AVERROR(ENOMEM);
 
-    s->diff = diff_c;
-    s->comb = comb_c;
-    s->var  = var_c;
+    ff_pullup_init_dsp(s);
 
-#if ARCH_X86
-    ff_pullup_init_x86(s);
-#endif
     return 0;
 }
 
@@ -597,7 +602,6 @@ static void pullup_submit_field(PullupContext *s, PullupBuffer *b, int parity)
     compute_metric(s, f->diffs, f, parity, f->prev->prev, parity, s->diff);
     compute_metric(s, f->combs, parity ? f->prev : f, 0, parity ? f : f->prev, 1, s->comb);
     compute_metric(s, f->vars, f, parity, f, -1, s->var);
-    emms_c();
 
     /* Advance the circular list */
     if (!s->first)

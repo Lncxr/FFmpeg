@@ -192,6 +192,11 @@ static av_cold int imc_decode_init(AVCodecContext *avctx)
     static AVOnce init_static_once = AV_ONCE_INIT;
     float scale = 1.0f / (16384);
 
+    if (avctx->sample_rate <= 0) {
+        av_log(avctx, AV_LOG_ERROR, "Invalid sample rate %d\n", avctx->sample_rate);
+        return AVERROR(EINVAL);
+    }
+
     if (avctx->codec_id == AV_CODEC_ID_IAC && avctx->sample_rate > 96000) {
         av_log(avctx, AV_LOG_ERROR,
                "Strange sample rate of %i, file likely corrupt or "
@@ -438,6 +443,9 @@ static int bit_allocation(IMCContext *q, IMCChannel *chctx,
     float workT[32];
     int flg;
     int found_indx = 0;
+
+    if (freebits < 0)
+        return AVERROR_INVALIDDATA;
 
     for (i = 0; i < BANDS; i++)
         highest = FFMAX(highest, chctx->flcoeffs1[i]);
@@ -966,6 +974,8 @@ static int imc_decode_frame(AVCodecContext *avctx, AVFrame *frame,
 
     LOCAL_ALIGNED_16(uint16_t, buf16, [(IMC_BLOCK_SIZE + AV_INPUT_BUFFER_PADDING_SIZE) / 2]);
 
+    memset(buf16 + IMC_BLOCK_SIZE/2, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+
     q->avctx = avctx;
 
     if (buf_size < IMC_BLOCK_SIZE * avctx->ch_layout.nb_channels) {
@@ -1031,7 +1041,6 @@ const FFCodec ff_imc_decoder = {
     FF_CODEC_DECODE_CB(imc_decode_frame),
     .flush          = flush,
     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_CHANNEL_CONF,
-    CODEC_SAMPLEFMTS(AV_SAMPLE_FMT_FLTP),
     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
 };
 #endif
@@ -1047,7 +1056,6 @@ const FFCodec ff_iac_decoder = {
     FF_CODEC_DECODE_CB(imc_decode_frame),
     .flush          = flush,
     .p.capabilities = AV_CODEC_CAP_DR1,
-    CODEC_SAMPLEFMTS(AV_SAMPLE_FMT_FLTP),
     .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
 };
 #endif

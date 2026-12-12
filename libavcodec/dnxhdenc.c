@@ -38,7 +38,6 @@
 #include "mpegvideo.h"
 #include "mpegvideoenc.h"
 #include "pixblockdsp.h"
-#include "packet_internal.h"
 #include "profiles.h"
 #include "dnxhdenc.h"
 
@@ -351,6 +350,40 @@ static av_cold int dnxhd_init_rc(DNXHDEncContext *ctx)
     return 0;
 }
 
+/* CLV: 0 BT.709, 1 BT.2020 NCL, 2 BT.2020 CL, 3 out-of-band */
+static int dnxhd_color_volume(const AVCodecContext *avctx, int hr, int rgb)
+{
+    enum AVColorPrimaries pri = avctx->color_primaries;
+    enum AVColorTransferCharacteristic trc = avctx->color_trc;
+    int clv;
+
+    if (rgb)
+        clv = pri == AVCOL_PRI_BT2020;
+    else if (avctx->colorspace == AVCOL_SPC_BT709 ||
+             avctx->colorspace == AVCOL_SPC_UNSPECIFIED)
+        clv = 0;
+    else if (avctx->colorspace == AVCOL_SPC_BT2020_NCL)
+        clv = 1;
+    else if (avctx->colorspace == AVCOL_SPC_BT2020_CL)
+        clv = 2;
+    else
+        return 3;
+
+    /* in-band color volumes are video range, BT.2020 is only for DNxHR */
+    if (avctx->color_range == AVCOL_RANGE_JPEG || (clv && !hr) ||
+        (pri != AVCOL_PRI_UNSPECIFIED &&
+         pri != (clv ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709)))
+        return 3;
+    /* ST 2067-70 uses CLV=1 for BT.2020 PQ and HLG */
+    if (trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67)
+        return clv == 1 ? 1 : 3;
+    if (trc != AVCOL_TRC_UNSPECIFIED && trc != AVCOL_TRC_BT709 &&
+        trc != AVCOL_TRC_SMPTE170M && trc != AVCOL_TRC_BT2020_10 &&
+        trc != AVCOL_TRC_BT2020_12)
+        return 3;
+    return clv;
+}
+
 static av_cold int dnxhd_encode_init(AVCodecContext *avctx)
 {
     DNXHDEncContext *ctx = avctx->priv_data;
@@ -391,6 +424,7 @@ static av_cold int dnxhd_encode_init(AVCodecContext *avctx)
     }
 
     ctx->is_444 = ctx->profile == AV_PROFILE_DNXHR_444;
+    ctx->rgb    = avctx->pix_fmt == AV_PIX_FMT_GBRP10;
     avctx->profile = ctx->profile;
     ctx->cid = ff_dnxhd_find_cid(avctx, ctx->bit_depth);
     if (!ctx->cid) {
@@ -399,6 +433,9 @@ static av_cold int dnxhd_encode_init(AVCodecContext *avctx)
         ff_dnxhd_print_profiles(avctx, AV_LOG_ERROR);
         return AVERROR(EINVAL);
     }
+    ctx->clv = dnxhd_color_volume(avctx, ctx->cid >= 1270 && ctx->cid <= 1274, ctx->rgb);
+    /* ACF implies the BT.709 matrix, otherwise use a YCbCr bitstream */
+    ctx->acf = avctx->pix_fmt == AV_PIX_FMT_YUV444P10 && !ctx->clv;
     av_log(avctx, AV_LOG_DEBUG, "cid %d\n", ctx->cid);
 
     if (ctx->cid >= 1270 && ctx->cid <= 1274)
@@ -542,7 +579,7 @@ static int dnxhd_write_header(AVCodecContext *avctx, uint8_t *buf)
     buf[0x21] = ctx->bit_depth == 10 ? 0x58 : 0x38;
     buf[0x22] = 0x88 + (ctx->interlaced << 2);
     AV_WB32(buf + 0x28, ctx->cid); // CID
-    buf[0x2c] = (!ctx->interlaced << 7) | (ctx->is_444 << 6) | (avctx->pix_fmt == AV_PIX_FMT_YUV444P10);
+    buf[0x2c] = (!ctx->interlaced << 7) | (ctx->is_444 << 6) | (ctx->clv << 1) | (ctx->rgb || ctx->acf);
 
     buf[0x5f] = 0x01; // UDL
 
@@ -576,8 +613,8 @@ void dnxhd_encode_block(PutBitContext *pb, DNXHDEncContext *ctx,
     int last_non_zero = 0;
     int slevel, i, j;
 
-    dnxhd_encode_dc(pb, ctx, block[0] - ctx->m.c.last_dc[n]);
-    ctx->m.c.last_dc[n] = block[0];
+    dnxhd_encode_dc(pb, ctx, block[0] - ctx->m.last_dc[n]);
+    ctx->m.last_dc[n] = block[0];
 
     for (i = 1; i <= last_index; i++) {
         j = ctx->m.c.intra_scantable.permutated[i];
@@ -679,14 +716,16 @@ void dnxhd_get_blocks(DNXHDEncContext *ctx, int mb_x, int mb_y)
     const int bw = 1 << bs;
     int dct_y_offset = ctx->dct_y_offset;
     int dct_uv_offset = ctx->dct_uv_offset;
+    int dct_v_offset = ctx->vlinesize * 8;
     int linesize = ctx->m.c.linesize;
     int uvlinesize = ctx->m.c.uvlinesize;
+    int vlinesize = ctx->vlinesize;
     const uint8_t *ptr_y = ctx->thread[0]->src[0] +
                            ((mb_y << 4) * ctx->m.c.linesize) + (mb_x << bs + 1);
     const uint8_t *ptr_u = ctx->thread[0]->src[1] +
                            ((mb_y << 4) * ctx->m.c.uvlinesize) + (mb_x << bs + ctx->is_444);
     const uint8_t *ptr_v = ctx->thread[0]->src[2] +
-                           ((mb_y << 4) * ctx->m.c.uvlinesize) + (mb_x << bs + ctx->is_444);
+                           ((mb_y << 4) * ctx->vlinesize) + (mb_x << bs + ctx->is_444);
     PixblockDSPContext *pdsp = &ctx->m.pdsp;
     VideoDSPContext *vdsp = &ctx->m.c.vdsp;
 
@@ -708,12 +747,14 @@ void dnxhd_get_blocks(DNXHDEncContext *ctx, int mb_x, int mb_y)
                                uvlinesize, 16,
                                0, 0, uv_w, uv_h);
         vdsp->emulated_edge_mc(&ctx->edge_buf_uv[1][0], ptr_v,
-                               uvlinesize, ctx->m.c.uvlinesize,
+                               uvlinesize, ctx->vlinesize,
                                uvlinesize, 16,
                                0, 0, uv_w, uv_h);
 
         dct_y_offset =  bw * linesize;
         dct_uv_offset = bw * uvlinesize;
+        dct_v_offset  = dct_uv_offset;
+        vlinesize     = uvlinesize;
         ptr_y = &ctx->edge_buf_y[0];
         ptr_u = &ctx->edge_buf_uv[0][0];
         ptr_v = &ctx->edge_buf_uv[1][0];
@@ -735,12 +776,14 @@ void dnxhd_get_blocks(DNXHDEncContext *ctx, int mb_x, int mb_y)
                                uvlinesize / 2, 16,
                                0, 0, uv_w, uv_h);
         vdsp->emulated_edge_mc(&ctx->edge_buf_uv[1][0], ptr_v,
-                               uvlinesize, ctx->m.c.uvlinesize,
+                               uvlinesize, ctx->vlinesize,
                                uvlinesize / 2, 16,
                                0, 0, uv_w, uv_h);
 
         dct_y_offset =  bw * linesize / 2;
         dct_uv_offset = bw * uvlinesize / 2;
+        dct_v_offset  = dct_uv_offset;
+        vlinesize     = uvlinesize;
         ptr_y = &ctx->edge_buf_y[0];
         ptr_u = &ctx->edge_buf_uv[0][0];
         ptr_v = &ctx->edge_buf_uv[1][0];
@@ -750,7 +793,7 @@ void dnxhd_get_blocks(DNXHDEncContext *ctx, int mb_x, int mb_y)
         pdsp->get_pixels(ctx->blocks[0], ptr_y,      linesize);
         pdsp->get_pixels(ctx->blocks[1], ptr_y + bw, linesize);
         pdsp->get_pixels(ctx->blocks[2], ptr_u,      uvlinesize);
-        pdsp->get_pixels(ctx->blocks[3], ptr_v,      uvlinesize);
+        pdsp->get_pixels(ctx->blocks[3], ptr_v,      vlinesize);
 
         if (mb_y + 1 == ctx->m.c.mb_height && ctx->m.c.avctx->height == 1080) {
             if (ctx->interlaced) {
@@ -764,8 +807,8 @@ void dnxhd_get_blocks(DNXHDEncContext *ctx, int mb_x, int mb_y)
                                         ptr_u + dct_uv_offset,
                                         uvlinesize);
                 ctx->get_pixels_8x4_sym(ctx->blocks[7],
-                                        ptr_v + dct_uv_offset,
-                                        uvlinesize);
+                                        ptr_v + dct_v_offset,
+                                        vlinesize);
             } else {
                 ctx->m.c.bdsp.clear_block(ctx->blocks[4]);
                 ctx->m.c.bdsp.clear_block(ctx->blocks[5]);
@@ -780,7 +823,7 @@ void dnxhd_get_blocks(DNXHDEncContext *ctx, int mb_x, int mb_y)
             pdsp->get_pixels(ctx->blocks[6],
                              ptr_u + dct_uv_offset, uvlinesize);
             pdsp->get_pixels(ctx->blocks[7],
-                             ptr_v + dct_uv_offset, uvlinesize);
+                             ptr_v + dct_v_offset, vlinesize);
         }
     } else {
         pdsp->get_pixels(ctx->blocks[0], ptr_y,      linesize);
@@ -793,10 +836,10 @@ void dnxhd_get_blocks(DNXHDEncContext *ctx, int mb_x, int mb_y)
         pdsp->get_pixels(ctx->blocks[8], ptr_u + dct_uv_offset, uvlinesize);
         pdsp->get_pixels(ctx->blocks[9], ptr_u + dct_uv_offset + bw, uvlinesize);
 
-        pdsp->get_pixels(ctx->blocks[4], ptr_v,      uvlinesize);
-        pdsp->get_pixels(ctx->blocks[5], ptr_v + bw, uvlinesize);
-        pdsp->get_pixels(ctx->blocks[10], ptr_v + dct_uv_offset, uvlinesize);
-        pdsp->get_pixels(ctx->blocks[11], ptr_v + dct_uv_offset + bw, uvlinesize);
+        pdsp->get_pixels(ctx->blocks[4], ptr_v,      vlinesize);
+        pdsp->get_pixels(ctx->blocks[5], ptr_v + bw, vlinesize);
+        pdsp->get_pixels(ctx->blocks[10], ptr_v + dct_v_offset, vlinesize);
+        pdsp->get_pixels(ctx->blocks[11], ptr_v + dct_v_offset + bw, vlinesize);
     }
 }
 
@@ -823,9 +866,9 @@ static int dnxhd_calc_bits_thread(AVCodecContext *avctx, void *arg,
     LOCAL_ALIGNED_16(int16_t, block, [64]);
     ctx = ctx->thread[threadnr];
 
-    ctx->m.c.last_dc[0] =
-    ctx->m.c.last_dc[1] =
-    ctx->m.c.last_dc[2] = 1 << (ctx->bit_depth + 2);
+    ctx->m.last_dc[0] =
+    ctx->m.last_dc[1] =
+    ctx->m.last_dc[2] = 1 << (ctx->bit_depth + 2);
 
     for (int mb_x = 0; mb_x < ctx->m.c.mb_width; mb_x++) {
         unsigned mb = mb_y * ctx->m.c.mb_width + mb_x;
@@ -847,7 +890,7 @@ static int dnxhd_calc_bits_thread(AVCodecContext *avctx, void *arg,
                                              qscale, &overflow);
             ac_bits   += dnxhd_calc_ac_bits(ctx, block, last_index);
 
-            diff = block[0] - ctx->m.c.last_dc[n];
+            diff = block[0] - ctx->m.last_dc[n];
             if (diff < 0)
                 nbits = av_log2_16bit(-2 * diff);
             else
@@ -856,7 +899,7 @@ static int dnxhd_calc_bits_thread(AVCodecContext *avctx, void *arg,
             av_assert1(nbits < ctx->bit_depth + 4);
             dc_bits += ctx->cid_table->dc_bits[nbits] + nbits;
 
-            ctx->m.c.last_dc[n] = block[0];
+            ctx->m.last_dc[n] = block[0];
 
             if (avctx->mb_decision == FF_MB_DECISION_RD || !RC_VARIANCE) {
                 dnxhd_unquantize_c(ctx, block, i, qscale, last_index);
@@ -881,16 +924,16 @@ static int dnxhd_encode_thread(AVCodecContext *avctx, void *arg,
     init_put_bits(pb, (uint8_t *)arg + ctx->data_offset + ctx->slice_offs[jobnr],
                   ctx->slice_size[jobnr]);
 
-    ctx->m.c.last_dc[0] =
-    ctx->m.c.last_dc[1] =
-    ctx->m.c.last_dc[2] = 1 << (ctx->bit_depth + 2);
+    ctx->m.last_dc[0] =
+    ctx->m.last_dc[1] =
+    ctx->m.last_dc[2] = 1 << (ctx->bit_depth + 2);
     for (int mb_x = 0; mb_x < ctx->m.c.mb_width; mb_x++) {
         unsigned mb = mb_y * ctx->m.c.mb_width + mb_x;
         int qscale = ctx->mb_qscale[mb];
         int i;
 
         put_bits(pb, 11, qscale);
-        put_bits(pb, 1, avctx->pix_fmt == AV_PIX_FMT_YUV444P10);
+        put_bits(pb, 1, ctx->acf);
 
         dnxhd_get_blocks(ctx, mb_x, mb_y);
 
@@ -963,10 +1006,11 @@ static int dnxhd_mb_var_thread(AVCodecContext *avctx, void *arg,
             ctx->mb_cmp[mb].mb    = mb;
         }
     } else { // 10-bit
-        const int linesize = ctx->m.c.linesize >> 1;
+        const int linesize = (ctx->rgb ? ctx->m.c.uvlinesize : ctx->m.c.linesize) / 2;
+        /* Keep using green for RGB variance, independently of coding order. */
+        const uint16_t *plane = (const uint16_t *)ctx->thread[0]->src[ctx->rgb ? 1 : 0];
         for (int mb_x = 0; mb_x < ctx->m.c.mb_width; ++mb_x) {
-            const uint16_t *pix = (const uint16_t *)ctx->thread[0]->src[0] +
-                                     ((mb_y << 4) * linesize) + (mb_x << 4);
+            const uint16_t *pix = plane + ((mb_y << 4) * linesize) + (mb_x << 4);
             unsigned mb  = mb_y * ctx->m.c.mb_width + mb_x;
             int sum = 0;
             int sqsum = 0;
@@ -1230,11 +1274,19 @@ retry:
     return 0;
 }
 
+/* RGB mode channels are R, G, B */
+static const uint8_t rgb_planes[3] = { 2, 0, 1 };
+static const uint8_t yuv_planes[3] = { 0, 1, 2 };
+
 static void dnxhd_load_picture(DNXHDEncContext *ctx, const AVFrame *frame)
 {
+    const uint8_t *planes = ctx->rgb ? rgb_planes : yuv_planes;
+    const int field_scale = 1 << ctx->interlaced;
+
     for (int i = 0; i < ctx->m.c.avctx->thread_count; i++) {
-        ctx->thread[i]->m.c.linesize    = frame->linesize[0] << ctx->interlaced;
-        ctx->thread[i]->m.c.uvlinesize  = frame->linesize[1] << ctx->interlaced;
+        ctx->thread[i]->m.c.linesize    = frame->linesize[planes[0]] * field_scale;
+        ctx->thread[i]->m.c.uvlinesize  = frame->linesize[planes[1]] * field_scale;
+        ctx->thread[i]->vlinesize       = frame->linesize[planes[2]] * field_scale;
         ctx->thread[i]->dct_y_offset    = ctx->m.c.linesize  *8;
         ctx->thread[i]->dct_uv_offset   = ctx->m.c.uvlinesize*8;
     }
@@ -1259,9 +1311,10 @@ static int dnxhd_encode_picture(AVCodecContext *avctx, AVPacket *pkt,
 
 encode_coding_unit:
     for (i = 0; i < 3; i++) {
-        ctx->src[i] = frame->data[i];
+        int plane = (ctx->rgb ? rgb_planes : yuv_planes)[i];
+        ctx->src[i] = frame->data[plane];
         if (ctx->interlaced && ctx->cur_field)
-            ctx->src[i] += frame->linesize[i];
+            ctx->src[i] += frame->linesize[plane];
     }
 
     dnxhd_write_header(avctx, buf);
@@ -1300,7 +1353,7 @@ encode_coding_unit:
         goto encode_coding_unit;
     }
 
-    ff_side_data_set_encoder_stats(pkt, ctx->qscale * FF_QP2LAMBDA, NULL, 0, AV_PICTURE_TYPE_I);
+    ff_encode_add_stats_side_data(pkt, ctx->qscale * FF_QP2LAMBDA, NULL, 0, AV_PICTURE_TYPE_I);
 
     *got_packet = 1;
     return 0;
@@ -1364,7 +1417,7 @@ const FFCodec ff_dnxhd_encoder = {
 
 void ff_dnxhdenc_init(DNXHDEncContext *ctx)
 {
-#if ARCH_X86
+#if ARCH_X86 && HAVE_X86ASM
     ff_dnxhdenc_init_x86(ctx);
 #endif
 }

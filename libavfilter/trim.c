@@ -40,6 +40,7 @@ typedef struct TrimContext {
      * AVOptions
      */
     int64_t duration;
+    int disable_commands;
     int64_t start_time, end_time;
     int64_t start_frame, end_frame;
     /*
@@ -65,6 +66,7 @@ typedef struct TrimContext {
      * duration in the timebase units
      */
     int64_t duration_tb;
+    int64_t duration_end_pts;
 
     int64_t next_pts;
 
@@ -77,9 +79,16 @@ static av_cold int init(AVFilterContext *ctx)
 {
     TrimContext *s = ctx->priv;
 
-    s->first_pts = AV_NOPTS_VALUE;
+    s->first_pts = s->duration_end_pts = AV_NOPTS_VALUE;
 
     return 0;
+}
+
+static void set_first_pts(TrimContext *s, int64_t pts)
+{
+    s->first_pts = pts;
+    if (s->duration_tb > 0 && pts <= INT64_MAX - s->duration_tb)
+        s->duration_end_pts = pts + s->duration_tb;
 }
 
 #if CONFIG_TRIM_FILTER
@@ -90,10 +99,8 @@ static int trim_filter_frame(AVFilterLink *inlink, AVFrame *frame)
     int drop;
 
     /* drop everything if EOF has already been returned */
-    if (s->eof) {
-        av_frame_free(&frame);
+    if (s->eof)
         return 0;
-    }
 
     if (s->start_frame >= 0 || s->start_pts != AV_NOPTS_VALUE) {
         drop = 1;
@@ -107,7 +114,7 @@ static int trim_filter_frame(AVFilterLink *inlink, AVFrame *frame)
     }
 
     if (s->first_pts == AV_NOPTS_VALUE && frame->pts != AV_NOPTS_VALUE)
-        s->first_pts = frame->pts;
+        set_first_pts(s, frame->pts);
 
     if (s->end_frame != INT64_MAX || s->end_pts != AV_NOPTS_VALUE || s->duration_tb) {
         drop = 1;
@@ -131,13 +138,10 @@ static int trim_filter_frame(AVFilterLink *inlink, AVFrame *frame)
 
     s->nb_frames++;
 
-    return ff_filter_frame(ctx->outputs[0], frame);
+    return 1;
 
 drop:
-    if (!s->eof)
-        ff_filter_set_ready(ctx, 100);
     s->nb_frames++;
-    av_frame_free(&frame);
     return 0;
 }
 #endif // CONFIG_TRIM_FILTER
@@ -152,10 +156,8 @@ static int atrim_filter_frame(AVFilterLink *inlink, AVFrame *frame)
     int drop;
 
     /* drop everything if EOF has already been returned */
-    if (s->eof) {
-        av_frame_free(&frame);
+    if (s->eof)
         return 0;
-    }
 
     if (frame->pts != AV_NOPTS_VALUE)
         pts = av_rescale_q(frame->pts, inlink->time_base,
@@ -188,7 +190,7 @@ static int atrim_filter_frame(AVFilterLink *inlink, AVFrame *frame)
     }
 
     if (s->first_pts == AV_NOPTS_VALUE)
-        s->first_pts = pts + start_sample;
+        set_first_pts(s, pts + start_sample);
 
     /* check if at least a part of the frame is before the end time */
     if (s->end_sample == INT64_MAX && s->end_pts == AV_NOPTS_VALUE && !s->duration_tb) {
@@ -230,10 +232,8 @@ static int atrim_filter_frame(AVFilterLink *inlink, AVFrame *frame)
 
     if (start_sample) {
         AVFrame *out = ff_get_audio_buffer(ctx->outputs[0], end_sample - start_sample);
-        if (!out) {
-            av_frame_free(&frame);
+        if (!out)
             return AVERROR(ENOMEM);
-        }
 
         av_frame_copy_props(out, frame);
         av_samples_copy(out->extended_data, frame->extended_data, 0, start_sample,
@@ -243,18 +243,16 @@ static int atrim_filter_frame(AVFilterLink *inlink, AVFrame *frame)
             out->pts += av_rescale_q(start_sample, (AVRational){ 1, out->sample_rate },
                                      inlink->time_base);
 
-        av_frame_free(&frame);
-        frame = out;
+        av_frame_unref(frame);
+        av_frame_move_ref(frame, out);
+        av_frame_free(&out);
     } else
         frame->nb_samples = end_sample;
 
-    return ff_filter_frame(ctx->outputs[0], frame);
+    return 1;
 
 drop:
-    if (!s->eof)
-        ff_filter_set_ready(ctx, 100);
     s->nb_samples += frame->nb_samples;
-    av_frame_free(&frame);
     return 0;
 }
 #endif // CONFIG_ATRIM_FILTER
@@ -295,24 +293,37 @@ static int activate(AVFilterContext *ctx)
     TrimContext *s = ctx->priv;
     AVFilterLink *inlink = ctx->inputs[0];
     AVFilterLink *outlink = ctx->outputs[0];
+    AVFrame *frame = NULL;
+    int ret;
 
     FF_FILTER_FORWARD_STATUS_BACK(outlink, inlink);
 
-    if (!s->eof && ff_inlink_queued_frames(inlink)) {
-        AVFrame *frame = NULL;
-        int ret;
-
-        ret = ff_inlink_consume_frame(inlink, &frame);
+    while ((ret = ff_inlink_consume_frame(inlink, &frame))) {
         if (ret < 0)
             return ret;
+
+        ret = s->filter_frame(inlink, frame);
         if (ret > 0)
-            return s->filter_frame(inlink, frame);
+            return ff_filter_frame(outlink, frame);
+        av_frame_free(&frame);
+        if (ret < 0)
+            return ret;
     }
 
     FF_FILTER_FORWARD_STATUS(inlink, outlink);
     FF_FILTER_FORWARD_WANTED(outlink, inlink);
 
     return FFERROR_NOT_READY;
+}
+
+static int process_command(AVFilterContext *ctx, const char *cmd, const char *arg,
+                           char *res, int res_len, int flags)
+{
+    TrimContext *s = ctx->priv;
+
+    if (s->disable_commands)
+        return AVERROR(ENOSYS);
+    return ff_filter_process_command(ctx, cmd, arg, res, res_len, flags);
 }
 
 #define OFFSET(x) offsetof(TrimContext, x)
@@ -328,9 +339,12 @@ static int activate(AVFilterContext *ctx)
     { "start_pts",   "Timestamp of the first frame that should be "                                                                                                         \
        " passed",                                                        OFFSET(start_pts),   AV_OPT_TYPE_INT64,  { .i64 = AV_NOPTS_VALUE }, INT64_MIN, INT64_MAX, FLAGS }, \
     { "end_pts",     "Timestamp of the first frame that should be "                                                                                                         \
-        "dropped again",                                                 OFFSET(end_pts),     AV_OPT_TYPE_INT64,  { .i64 = AV_NOPTS_VALUE }, INT64_MIN, INT64_MAX, FLAGS }, \
+        "dropped again",                                                 OFFSET(end_pts),     AV_OPT_TYPE_INT64,  { .i64 = AV_NOPTS_VALUE }, INT64_MIN, INT64_MAX, FLAGS | AV_OPT_FLAG_RUNTIME_PARAM }, \
     { "duration",    "Maximum duration of the output",                   OFFSET(duration),    AV_OPT_TYPE_DURATION, { .i64 = 0 },                    0, INT64_MAX, FLAGS }, \
-    { "durationi",   "Maximum duration of the output",                   OFFSET(duration),    AV_OPT_TYPE_DURATION, { .i64 = 0 },                    0, INT64_MAX, FLAGS },
+    { "durationi",   "Maximum duration of the output",                   OFFSET(duration),    AV_OPT_TYPE_DURATION, { .i64 = 0 },                    0, INT64_MAX, FLAGS }, \
+    { "disable_commands", NULL, OFFSET(disable_commands), AV_OPT_TYPE_BOOL, { .i64 = 0 }, 0, 1, 0 }, \
+    { "duration_end_pts", "Established duration cutoff in video ticks or audio samples", \
+      OFFSET(duration_end_pts), AV_OPT_TYPE_INT64, { .i64 = AV_NOPTS_VALUE }, INT64_MIN, INT64_MAX, FLAGS | AV_OPT_FLAG_EXPORT | AV_OPT_FLAG_READONLY },
 
 
 #if CONFIG_TRIM_FILTER
@@ -363,9 +377,11 @@ const FFFilter ff_vf_trim = {
     .p.flags       = AVFILTER_FLAG_METADATA_ONLY,
     .init        = init,
     .activate    = activate,
+    .process_command = process_command,
     .priv_size   = sizeof(TrimContext),
     FILTER_INPUTS(trim_inputs),
     FILTER_OUTPUTS(ff_video_default_filterpad),
+    .flags_internal = FF_FILTER_FLAG_DYNAMIC_FRAME_PARAMS,
 };
 #endif // CONFIG_TRIM_FILTER
 
@@ -399,6 +415,7 @@ const FFFilter ff_af_atrim = {
     .p.flags       = AVFILTER_FLAG_METADATA_ONLY,
     .init        = init,
     .activate    = activate,
+    .process_command = process_command,
     .priv_size   = sizeof(TrimContext),
     FILTER_INPUTS(atrim_inputs),
     FILTER_OUTPUTS(ff_audio_default_filterpad),

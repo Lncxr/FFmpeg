@@ -50,6 +50,10 @@ typedef struct APNGDemuxContext {
 
     int is_key_frame;
 
+    /* fcTL and fdAT chunks share a single sequence number, which must start
+     * at 0 and increase by one for every chunk, with no gap or duplicate */
+    uint32_t expected_seq;
+
     /*
      * loop options
      */
@@ -80,6 +84,12 @@ static int apng_probe(const AVProbeData *p)
         return 0;
 
     for (;;) {
+        /* Fewer than 8 bytes left means the next length and type are not
+         * both present. bytestream2_get_be32() then returns 0, so the type
+         * looks critical and a valid APNG is rejected. Ask for the header. */
+        if (bytestream2_get_bytes_left(&gb) < 8)
+            return AVERROR(EAGAIN);
+
         len = bytestream2_get_be32(&gb);
         if (len > 0x7fffffff)
             return 0;
@@ -88,8 +98,16 @@ static int apng_probe(const AVProbeData *p)
         /* we don't check IDAT size, as this is the last tag
          * we check, and it may be larger than the probe buffer */
         if (tag != MKTAG('I', 'D', 'A', 'T') &&
-            len + 4 > bytestream2_get_bytes_left(&gb))
+            len + 4 > bytestream2_get_bytes_left(&gb)) {
+            /* Ancillary chunks (bit 5 of the first type byte set, i.e. a
+             * lowercase first letter) may be large, e.g. a C2PA manifest.
+             * A PLTE is critical but small, and it can still straddle the
+             * probe buffer. acTL/IDAT may follow either of them. Other
+             * critical chunks still reject the file. */
+            if ((tag & 0x20) || tag == MKTAG('P', 'L', 'T', 'E'))
+                return AVERROR(EAGAIN);
             return 0;
+        }
 
         switch (tag) {
         case MKTAG('I', 'H', 'D', 'R'):
@@ -194,11 +212,8 @@ static int apng_read_header(AVFormatContext *s)
         if (acTL_found && ctx->num_play != 1) {
             int64_t size   = avio_size(pb);
             int64_t offset = avio_tell(pb);
-            if (size < 0) {
-                return size;
-            } else if (offset < 0) {
-                return offset;
-            } else if ((ret = ffio_ensure_seekback(pb, size - offset)) < 0) {
+            if (size < 0 || offset < 0 ||
+                (ret = ffio_ensure_seekback(pb, size - offset)) < 0) {
                 av_log(s, AV_LOG_WARNING, "Could not ensure seekback, will not loop\n");
                 ctx->num_play = 1;
             }
@@ -238,7 +253,33 @@ static int apng_read_header(AVFormatContext *s)
     }
 }
 
-static int decode_fctl_chunk(AVFormatContext *s, APNGDemuxContext *ctx, AVPacket *pkt)
+/* Out-of-order chunks are only reported: the sequence is resynchronized on the
+ * value actually read, so that every following chunk is not reported as well. */
+static void check_chunk_sequence(AVFormatContext *s, APNGDemuxContext *ctx,
+                                 const char *name, uint32_t sequence_number)
+{
+    /* A seek can resume at any frame, so resynchronize before checking. */
+    if (s->io_repositioned) {
+        ctx->expected_seq = sequence_number;
+        s->io_repositioned = 0;
+    }
+
+    if (sequence_number != ctx->expected_seq)
+        av_log(s, AV_LOG_WARNING, "Invalid %s sequence number %"PRIu32
+               ", expected %"PRIu32"\n", name, sequence_number, ctx->expected_seq);
+
+    ctx->expected_seq = sequence_number + 1;
+}
+
+/* check the sequence number of an fdAT chunk: it is the first field of the
+ * chunk, which the caller has just appended at the end of the packet */
+static void check_fdat_chunk(AVFormatContext *s, APNGDemuxContext *ctx,
+                             AVPacket *pkt, uint32_t len)
+{
+    check_chunk_sequence(s, ctx, "fdAT", AV_RB32(pkt->data + pkt->size - len - 4));
+}
+
+static int decode_fctl_chunk(AVFormatContext *s, APNGDemuxContext *ctx)
 {
     uint32_t sequence_number, width, height, x_offset, y_offset;
     uint16_t delay_num, delay_den;
@@ -254,6 +295,8 @@ static int decode_fctl_chunk(AVFormatContext *s, APNGDemuxContext *ctx, AVPacket
     dispose_op      = avio_r8(s->pb);
     blend_op        = avio_r8(s->pb);
     avio_skip(s->pb, 4); /* crc */
+
+    check_chunk_sequence(s, ctx, "fcTL", sequence_number);
 
     /* default is hundredths of seconds */
     if (!delay_den)
@@ -341,15 +384,18 @@ static int apng_read_packet(AVFormatContext *s, AVPacket *pkt)
         if (len != APNG_FCTL_CHUNK_SIZE)
             return AVERROR_INVALIDDATA;
 
-        if ((ret = decode_fctl_chunk(s, ctx, pkt)) < 0)
+        if ((ret = decode_fctl_chunk(s, ctx)) < 0)
             return ret;
 
-        /* fcTL must precede fdAT or IDAT */
+        /* fcTL may be followed by other chunks before fdAT or IDAT */
         len = avio_rb32(pb);
         tag = avio_rl32(pb);
-        if (len > 0x7fffffff ||
-            tag != MKTAG('f', 'd', 'A', 'T') &&
-            tag != MKTAG('I', 'D', 'A', 'T'))
+        if (len > 0x7fffffff)
+            return AVERROR_INVALIDDATA;
+
+        /* check for empty frame */
+        if (tag == MKTAG('f', 'c', 'T', 'L') ||
+            tag == MKTAG('I', 'E', 'N', 'D'))
             return AVERROR_INVALIDDATA;
 
         size = 38 /* fcTL */ + 8 /* len, tag */ + len + 4 /* crc */;
@@ -359,6 +405,12 @@ static int apng_read_packet(AVFormatContext *s, AVPacket *pkt)
         if ((ret = avio_seek(pb, -46, SEEK_CUR)) < 0 ||
             (ret = av_append_packet(pb, pkt, size)) < 0)
             return ret;
+
+        if (tag == MKTAG('f', 'd', 'A', 'T')) {
+            if (len < 4 || ret != size)
+                return AVERROR_INVALIDDATA;
+            check_fdat_chunk(s, ctx, pkt, len);
+        }
 
         if (ctx->num_play == 1 && (ret = ffio_ensure_seekback(pb, 8)) < 0)
             return ret;
@@ -373,6 +425,13 @@ static int apng_read_packet(AVFormatContext *s, AVPacket *pkt)
             if ((ret = avio_seek(pb, -8, SEEK_CUR)) < 0 ||
                 (ret = av_append_packet(pb, pkt, len + 12)) < 0)
                 return ret;
+
+            if (tag == MKTAG('f', 'd', 'A', 'T')) {
+                if (len < 4 || ret != len + 12)
+                    return AVERROR_INVALIDDATA;
+                check_fdat_chunk(s, ctx, pkt, len);
+            }
+
             if (ctx->num_play == 1 && (ret = ffio_ensure_seekback(pb, 8)) < 0)
                 return ret;
             len = avio_rb32(pb);
@@ -392,6 +451,7 @@ static int apng_read_packet(AVFormatContext *s, AVPacket *pkt)
             avio_seek(pb, -8, SEEK_CUR);
             return AVERROR_EOF;
         }
+        ctx->expected_seq = 0;
         if ((ret = avio_seek(pb, s->streams[0]->codecpar->extradata_size + 8, SEEK_SET)) < 0)
             return ret;
         return 0;

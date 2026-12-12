@@ -17,19 +17,11 @@
  */
 
 #include <float.h>
+#include <stdio.h>
+#include <string.h>
+
 #include "libavutil/lls.h"
 #include "checkasm.h"
-
-#define randomize_buffer(buf)                  \
-do {                                           \
-    double bmg[2], stddev = 10.0;              \
-                                               \
-    for (size_t i = 0; i < MAX_VARS_ALIGN; i += 2) { \
-        av_bmg_get(&checkasm_lfg, bmg);        \
-        buf[i]     = bmg[0] * stddev;          \
-        buf[i + 1] = bmg[1] * stddev;          \
-    }                                          \
-} while(0);
 
 static void test_update(LLSModel *lls, const double *var)
 {
@@ -77,7 +69,7 @@ static void test_evaluate(LLSModel *lls, const double *param, int order)
         fail();
     }
 
-    if (order == lls->indep_count)
+    if (order == lls->indep_count - 1)
         bench_new(lls, param, order);
 }
 
@@ -91,15 +83,19 @@ void checkasm_check_lls(void)
         LLSModel lls;
 
         avpriv_init_lls(&lls, counts[i]);
-        randomize_buffer(var);
-        randomize_buffer(param);
+        randomize_stddev_dbl(var, MAX_VARS_ALIGN, 10.0);
+        randomize_stddev_dbl(param, MAX_VARS_ALIGN, 10.0);
 
         if (check_func(lls.update_lls, "update_lls_%d", counts[i]))
             test_update(&lls, var);
+        for (size_t j = 0; j < MAX_VARS; j++)
+            randomize_stddev_dbl(lls.coeff[j], MAX_VARS, 10.0);
         for (size_t j = 0; j <= i; j++)
             if (check_func(lls.evaluate_lls, "evaluate_lls_%d_%d", counts[i],
-                           counts[j]))
-                test_evaluate(&lls, param + 1, counts[j]);
+                           counts[j])) {
+                test_evaluate(&lls, param + 1, counts[j] - 2);
+                test_evaluate(&lls, param + 1, counts[j] - 1);
+            }
     }
     report("lls");
 }

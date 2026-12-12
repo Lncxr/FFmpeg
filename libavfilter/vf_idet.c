@@ -21,9 +21,71 @@
 #include <float.h> /* FLT_MAX */
 
 #include "libavutil/common.h"
+#include "libavutil/mem.h"
 #include "libavutil/opt.h"
+#include "libavutil/pixdesc.h"
+
 #include "filters.h"
-#include "vf_idet.h"
+#include "vf_idetdsp.h"
+
+typedef enum {
+    TFF,
+    BFF,
+    PROGRESSIVE,
+    UNDETERMINED,
+} Type;
+
+typedef enum {
+    REPEAT_NONE,
+    REPEAT_TOP,
+    REPEAT_BOTTOM,
+} RepeatedField;
+
+typedef struct IDETSums {
+    int64_t alpha[2];
+    int64_t delta;
+    int64_t gamma[2];
+} IDETSums;
+
+/* below this many luma pixels per job, threading costs more than it saves */
+#define MIN_PIXELS_PER_JOB (128 * 1024)
+
+typedef struct IDETContext {
+    const AVClass *class;
+    IDETDSPContext dsp;
+
+    float interlace_threshold;
+    float progressive_threshold;
+    float repeat_threshold;
+    float half_life;
+    uint64_t decay_coefficient;
+
+    Type last_type;
+
+    uint64_t repeats[3];
+    uint64_t prestat[4];
+    uint64_t poststat[4];
+    uint64_t total_repeats[3];
+    uint64_t total_prestat[4];
+    uint64_t total_poststat[4];
+
+    #define HIST_SIZE 4
+    uint8_t history[HIST_SIZE];
+
+    AVFrame *cur;
+    AVFrame *next;
+    AVFrame *prev;
+
+    int interlaced_flag_accuracy;
+    int analyze_interlaced_flag;
+    int analyze_interlaced_flag_done;
+
+    const AVPixFmtDescriptor *csp;
+    int eof;
+
+    int nb_threads;
+    IDETSums *sums;
+} IDETContext;
 
 #define OFFSET(x) offsetof(IDETContext, x)
 #define FLAGS AV_OPT_FLAG_VIDEO_PARAM|AV_OPT_FLAG_FILTERING_PARAM
@@ -83,36 +145,55 @@ static const char *rep2str(RepeatedField repeated_field)
     return NULL;
 }
 
-int ff_idet_filter_line_c(const uint8_t *a, const uint8_t *b, const uint8_t *c, int w)
+static int filter_slice(AVFilterContext *ctx, void *arg, int jobnr, int nb_jobs)
 {
-    int x;
-    int ret=0;
+    IDETContext *idet = ctx->priv;
+    IDETSums *sums = &idet->sums[jobnr];
+    int64_t alpha[2] = { 0 };
+    int64_t delta = 0;
+    int64_t gamma[2] = { 0 };
+    ff_idet_filter_func filter_line = idet->dsp.filter_line;
 
-    for(x=0; x<w; x++){
-        int v = (*a++ + *c++) - 2 * *b++;
-        ret += FFABS(v);
+    for (int i = 0; i < idet->csp->nb_components; i++) {
+        int w = idet->cur->width;
+        int h = idet->cur->height;
+        int refs = idet->cur->linesize[i];
+        int rows, start, end;
+
+        if (i && i<3) {
+            w = AV_CEIL_RSHIFT(w, idet->csp->log2_chroma_w);
+            h = AV_CEIL_RSHIFT(h, idet->csp->log2_chroma_h);
+        }
+
+        /* rows 2 to h - 3 are analyzed, split across the jobs */
+        rows  = FFMAX(h - 4, 0);
+        start = 2 + ff_slice_pos(rows, jobnr,     nb_jobs);
+        end   = 2 + ff_slice_pos(rows, jobnr + 1, nb_jobs);
+
+        for (int y = start; y < end; y++) {
+            uint8_t *prev = &idet->prev->data[i][y*idet->prev->linesize[i]];
+            uint8_t *cur  = &idet->cur ->data[i][y*refs];
+            uint8_t *next = &idet->next->data[i][y*idet->next->linesize[i]];
+            alpha[ y   &1] += filter_line(cur-refs, prev, cur+refs, w);
+            alpha[(y^1)&1] += filter_line(cur-refs, next, cur+refs, w);
+            delta          += filter_line(cur-refs,  cur, cur+refs, w);
+            gamma[(y^1)&1] += filter_line(cur     , prev, cur     , w);
+        }
     }
 
-    return ret;
-}
+    sums->alpha[0] = alpha[0];
+    sums->alpha[1] = alpha[1];
+    sums->delta    = delta;
+    sums->gamma[0] = gamma[0];
+    sums->gamma[1] = gamma[1];
 
-int ff_idet_filter_line_c_16bit(const uint16_t *a, const uint16_t *b, const uint16_t *c, int w)
-{
-    int x;
-    int ret=0;
-
-    for(x=0; x<w; x++){
-        int v = (*a++ + *c++) - 2 * *b++;
-        ret += FFABS(v);
-    }
-
-    return ret;
+    return 0;
 }
 
 static void filter(AVFilterContext *ctx)
 {
     IDETContext *idet = ctx->priv;
-    int y, i;
+    int i;
     int64_t alpha[2]={0};
     int64_t delta=0;
     int64_t gamma[2]={0};
@@ -120,26 +201,18 @@ static void filter(AVFilterContext *ctx)
     RepeatedField repeat;
     int match = 0;
     AVDictionary **metadata = &idet->cur->metadata;
+    const int64_t pixels = (int64_t)idet->cur->width * idet->cur->height;
+    const int nb_jobs = av_clip64(pixels / MIN_PIXELS_PER_JOB, 1,
+                                  FFMIN(idet->cur->height, idet->nb_threads));
 
-    for (i = 0; i < idet->csp->nb_components; i++) {
-        int w = idet->cur->width;
-        int h = idet->cur->height;
-        int refs = idet->cur->linesize[i];
+    ff_filter_execute(ctx, filter_slice, NULL, NULL, nb_jobs);
 
-        if (i && i<3) {
-            w = AV_CEIL_RSHIFT(w, idet->csp->log2_chroma_w);
-            h = AV_CEIL_RSHIFT(h, idet->csp->log2_chroma_h);
-        }
-
-        for (y = 2; y < h - 2; y++) {
-            uint8_t *prev = &idet->prev->data[i][y*refs];
-            uint8_t *cur  = &idet->cur ->data[i][y*refs];
-            uint8_t *next = &idet->next->data[i][y*refs];
-            alpha[ y   &1] += idet->filter_line(cur-refs, prev, cur+refs, w);
-            alpha[(y^1)&1] += idet->filter_line(cur-refs, next, cur+refs, w);
-            delta          += idet->filter_line(cur-refs,  cur, cur+refs, w);
-            gamma[(y^1)&1] += idet->filter_line(cur     , prev, cur     , w);
-        }
+    for (i = 0; i < nb_jobs; i++) {
+        alpha[0] += idet->sums[i].alpha[0];
+        alpha[1] += idet->sums[i].alpha[1];
+        delta    += idet->sums[i].delta;
+        gamma[0] += idet->sums[i].gamma[0];
+        gamma[1] += idet->sums[i].gamma[1];
     }
 
     if      (alpha[0] > idet->interlace_threshold * alpha[1]){
@@ -259,6 +332,7 @@ static int filter_frame(AVFilterLink *link, AVFrame *picref)
 
         av_frame_free(&idet->cur );
         av_frame_free(&idet->next);
+        idet->csp = NULL;
     }
 
     idet->prev = idet->cur;
@@ -272,13 +346,9 @@ static int filter_frame(AVFilterLink *link, AVFrame *picref)
     if (!idet->prev)
         return 0;
 
-    if (!idet->csp)
+    if (!idet->csp) {
         idet->csp = av_pix_fmt_desc_get(link->format);
-    if (idet->csp->comp[0].depth > 8){
-        idet->filter_line = (ff_idet_filter_func)ff_idet_filter_line_c_16bit;
-#if ARCH_X86
-        ff_idet_init_x86(idet, 1);
-#endif
+        ff_idet_dsp_init(&idet->dsp, idet->csp->comp[0].depth);
     }
 
     if (idet->analyze_interlaced_flag) {
@@ -359,6 +429,7 @@ static av_cold void uninit(AVFilterContext *ctx)
     av_frame_free(&idet->prev);
     av_frame_free(&idet->cur );
     av_frame_free(&idet->next);
+    av_freep(&idet->sums);
 }
 
 static const enum AVPixelFormat pix_fmts[] = {
@@ -408,11 +479,21 @@ static av_cold int init(AVFilterContext *ctx)
     else
         idet->decay_coefficient = PRECISION;
 
-    idet->filter_line = ff_idet_filter_line_c;
+    ff_idet_dsp_init(&idet->dsp, 8);
 
-#if ARCH_X86
-    ff_idet_init_x86(idet, 0);
-#endif
+    return 0;
+}
+
+static int config_input(AVFilterLink *inlink)
+{
+    AVFilterContext *ctx = inlink->dst;
+    IDETContext *idet = ctx->priv;
+
+    idet->nb_threads = FFMAX(1, ff_filter_get_nb_threads(ctx));
+    av_freep(&idet->sums);
+    idet->sums = av_calloc(idet->nb_threads, sizeof(*idet->sums));
+    if (!idet->sums)
+        return AVERROR(ENOMEM);
 
     return 0;
 }
@@ -422,6 +503,7 @@ static const AVFilterPad idet_inputs[] = {
         .name         = "default",
         .type         = AVMEDIA_TYPE_VIDEO,
         .filter_frame = filter_frame,
+        .config_props = config_input,
     },
 };
 
@@ -436,7 +518,7 @@ static const AVFilterPad idet_outputs[] = {
 const FFFilter ff_vf_idet = {
     .p.name        = "idet",
     .p.description = NULL_IF_CONFIG_SMALL("Interlace detect Filter."),
-    .p.flags       = AVFILTER_FLAG_METADATA_ONLY,
+    .p.flags       = AVFILTER_FLAG_METADATA_ONLY | AVFILTER_FLAG_SLICE_THREADS,
     .p.priv_class  = &idet_class,
     .priv_size     = sizeof(IDETContext),
     .init          = init,

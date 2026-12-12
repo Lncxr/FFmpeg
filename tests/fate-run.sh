@@ -26,6 +26,7 @@ gen=${16:-no}
 hwaccel=${17:-none}
 report_type=${18:-standard}
 keep=${19:-0}
+test "$keep" -ge 1 || cleanfiles=${20}
 
 outdir="tests/data/fate"
 outfile="${outdir}/${test}"
@@ -43,8 +44,14 @@ esac
 
 
 target_path(){
-    test ${1} = ${1#/} && p=${target_path}/
-    echo ${p}${1}
+    case $1 in
+    [a-zA-Z]:/*|/*)
+        printf '%s\n' "$1"
+        ;;
+    *)
+        printf '%s\n' "$target_path/$1"
+        ;;
+    esac
 }
 
 # $1=value1, $2=value2, $3=threshold
@@ -94,20 +101,57 @@ runecho(){
     $target_exec $target_path/"$@" >&3
 }
 
+run_with_temp(){
+    run_with_patched_temp "$1" "$2" "$3"
+}
+
+# Overwrite bytes at a specific offset in a binary file.
+# Usage: patch_bytes file offset octal-byte-string
+patch_bytes(){
+    file=$1
+    offset=$2
+    bytes=$3
+    printf "%b" "$bytes" |
+        dd of="$file" bs=1 seek="$offset" conv=notrunc 2>/dev/null
+}
+
+# Like run_with_temp but applies byte patches between creation and processing,
+# allowing on-the-fly generation of files with controlled header corruption.
+# Patches are trailing offset/bytes pairs; multiple pairs may be specified.
+# Usage: run_with_patched_temp create_cmd process_cmd ext [offset bytes ...]
+run_with_patched_temp(){
+    create_tmp=$1
+    process_tmp=$2
+    filext=$3
+    tmpfile=${outdir}/$test.$filext
+    target_tmpfile=$(target_path "$tmpfile")
+    cleanfiles="$cleanfiles $tmpfile"
+    shift 3
+    run $create_tmp "$target_tmpfile" || return 1
+    while [ $# -ge 2 ]; do
+        patch_bytes "$tmpfile" "$1" "$2" || {
+            echo "Failed to patch $tmpfile at offset $1" >&2
+            return 1
+        }
+        shift 2
+    done
+    run $process_tmp "$target_tmpfile"
+}
+
 probefmt(){
-    run ffprobe${PROGSUF}${EXECSUF} -bitexact -show_entries format=format_name -print_format default=nw=1:nk=1 "$@"
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads -show_entries format=format_name -print_format default=nw=1:nk=1 "$@"
 }
 
 probecodec(){
-    run ffprobe${PROGSUF}${EXECSUF} -bitexact -show_entries stream=codec_name -print_format default=nw=1:nk=1 "$@"
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads -show_entries stream=codec_name -print_format default=nw=1:nk=1 "$@"
 }
 
 probeaudiostream(){
-    run ffprobe${PROGSUF}${EXECSUF} -bitexact -show_entries stream=codec_name,codec_time_base,sample_fmt,channels,channel_layout:side_data "$@"
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads -show_entries stream=codec_name,codec_time_base,sample_fmt,channels,channel_layout:side_data "$@"
 }
 
 probetags(){
-    run ffprobe${PROGSUF}${EXECSUF} -bitexact -show_entries format_tags "$@"
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads -show_entries format_tags "$@"
 }
 
 runlocal(){
@@ -116,24 +160,28 @@ runlocal(){
 }
 
 probeframes(){
-    run ffprobe${PROGSUF}${EXECSUF} -bitexact -show_frames "$@"
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads -show_frames "$@"
 }
 
 probechapters(){
-    run ffprobe${PROGSUF}${EXECSUF} -bitexact -show_chapters "$@"
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads -show_chapters "$@"
+}
+
+probe(){
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads "$@"
 }
 
 probegaplessinfo(){
     filename="$1"
     shift
-    run ffprobe${PROGSUF}${EXECSUF} -bitexact -select_streams a -show_entries format=start_time,duration:stream=index,start_pts,duration_ts "$filename" "$@"
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads -select_streams a -show_entries format=start_time,duration:stream=index,start_pts,duration_ts "$filename" "$@"
     pktfile1="${outdir}/${test}.pkts"
     framefile1="${outdir}/${test}.frames"
     cleanfiles="$cleanfiles $pktfile1 $framefile1"
-    run ffprobe${PROGSUF}${EXECSUF} -bitexact -select_streams a -of compact -count_packets -show_entries packet=pts,dts,duration,flags:stream=nb_read_packets "$filename" "$@" > "$pktfile1"
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads -select_streams a -of compact -count_packets -show_entries packet=pts,dts,duration,flags:packet_side_data:stream=nb_read_packets "$filename" "$@" > "$pktfile1"
     head -n 8 "$pktfile1"
     tail -n 9 "$pktfile1"
-    run ffprobe${PROGSUF}${EXECSUF} -bitexact -select_streams a -of compact -count_frames -show_entries frame=pts,pkt_dts,best_effort_timestamp,pkt_duration,nb_samples:stream=nb_read_frames "$filename" "$@" > "$framefile1"
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads -select_streams a -of compact -count_frames -show_entries frame=pts,pkt_dts,best_effort_timestamp,pkt_duration,nb_samples:stream=nb_read_frames "$filename" "$@" > "$framefile1"
     head -n 8 "$framefile1"
     tail -n 9 "$framefile1"
 }
@@ -148,12 +196,63 @@ ffmpeg(){
     run ffmpeg${PROGSUF}${EXECSUF} ${ffmpeg_args}
 }
 
+# Read the two UInt32 values after the generated header's 0x320D local tag
+# and array header (16 bytes, two elements of four bytes each).
+mxf_video_line_map(){
+    od -An -v -tu1 -N 65536 "$1" | awk '
+        BEGIN { header_size = split("50 13 0 16 0 0 0 2 0 0 0 4", header) }
+        {
+            for (i = 1; bytes < 8 && i <= NF; i++) {
+                if (matched < header_size) {
+                    matched = $i == header[matched + 1] ? matched + 1 : ($i == header[1])
+                } else {
+                    bytes++
+                    field = int((bytes - 1) / 4)
+                    line[field] = 256 * line[field] + $i
+                }
+            }
+        }
+        END {
+            if (bytes != 8)
+                exit 1
+            printf "video_line_map: (%d, %d)\n", line[0], line[1]
+        }
+    '
+}
+
+mxf_field_order(){
+    probe_entries=$1
+    shift
+    mxf_file="$outdir/$test.mxf"
+    probe_file="$outdir/$test.probe"
+    cleanfiles="$cleanfiles $mxf_file $probe_file"
+    ffmpeg -v error -y "$@" -f mxf "$(target_path "$mxf_file")" || return 1
+    mxf_video_line_map "$mxf_file" || return 1
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -v debug -show_entries "$probe_entries" \
+        -print_format default=nw=1 "$(target_path "$mxf_file")" > "$probe_file" 2>&1 ||
+        { cat "$probe_file" >&2; return 1; }
+    if [ -n "${mxf_expected_layout-}" ]; then
+        awk -v expected="$mxf_expected_layout" '
+            /] FrameLayout:/ { actual = $NF }
+            END {
+                if (actual == expected)
+                    exit 0
+                printf "Expected FrameLayout %s, got %s\n", expected, (actual == "" ? "missing" : actual)
+                exit 1
+            }
+        ' "$probe_file" || return 1
+    fi
+    awk '/] FieldDominance:/ { sub(/^.*] /, ""); print; exit }' "$probe_file"
+    sed -n -e '/^height=/p' -e '/^field_order=/p' -e '/^display_aspect_ratio=/p' \
+        -e '/^interlaced_frame=/p' -e '/^top_field_first=/p' "$probe_file"
+}
+
 ffprobe_demux(){
     filename=$1
     shift
     print_filename=$(basename "$filename")
     run ffprobe${PROGSUF}${EXECSUF} -print_filename "${print_filename}" \
-        -of compact -bitexact -show_format -show_streams -show_packets  \
+        -of compact -bitexact -threads $threads -show_format -show_streams -show_packets  \
         -show_data_hash CRC32 "$filename" "$@"
 }
 
@@ -188,6 +287,24 @@ pcm(){
     ffmpeg -auto_conversion_filters "$@" -vn -f s16le -
 }
 
+qdmc_flush(){
+    clip="$outdir/$test.mov"
+    fresh="$outdir/$test.pcm"
+    expected="$outdir/$test-expected.pcm"
+    looped="$outdir/$test-looped.pcm"
+    test "$keep" -ge 1 || cleanfiles="$cleanfiles $clip $fresh $expected $looped"
+
+    # Loop a four-packet excerpt to exercise two decoder flushes.
+    ffmpeg -i "$1" -map 0:a:0 -c:a copy -frames:a 4 -movie_timescale 44100 \
+        -y "$(target_path "$clip")" || return
+    pcm -i "$(target_path "$clip")" > "$fresh" || return
+    # Four packets of 8192 stereo S16 samples.
+    test "$(wc -c < "$fresh")" -eq 131072 || return 1
+    cat "$fresh" "$fresh" "$fresh" > "$expected" || return
+    pcm -stream_loop 2 -i "$(target_path "$clip")" > "$looped" || return
+    cmp "$expected" "$looped"
+}
+
 fmtstdout(){
     fmt=$1
     shift 1
@@ -201,7 +318,7 @@ enc_dec_pcm(){
     src_file=$(target_path $4)
     shift 4
     encfile="${outdir}/${test}.${out_fmt}"
-    cleanfiles=$encfile
+    cleanfiles="$cleanfiles $encfile"
     encfile=$(target_path ${encfile})
     ffmpeg -auto_conversion_filters -i $src_file "$@" -f $out_fmt -y ${encfile} || return
     ffmpeg -auto_conversion_filters -bitexact -i ${encfile} -c:a pcm_${pcm_fmt} -fflags +bitexact -f ${dec_fmt} -
@@ -249,7 +366,7 @@ enc_dec(){
     do_md5sum $decfile
     tests/tiny_psnr${HOSTEXECSUF} $srcfile $decfile $cmp_unit $cmp_shift
     test -z "$ffprobe_opts" || \
-        run ffprobe${PROGSUF}${EXECSUF} -bitexact $ffprobe_opts $tencfile || return
+        run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads $ffprobe_opts $tencfile || return
 }
 
 transcode(){
@@ -262,19 +379,55 @@ transcode(){
     additional_input=$7
     final_decode=$8
     enc_opt_in=$9
+    final_encode_muxer="${10}"
     test -z "$additional_input" || additional_input="$DEC_OPTS $additional_input"
+    test -z "$final_encode_muxer" && final_encode_muxer="framecrc"
     encfile="${outdir}/${test}.${enc_fmt}"
     test $keep -ge 1 || cleanfiles="$cleanfiles $encfile"
-    tsrcfile=$(target_path $srcfile)
+    # lavfi graphs are not file paths, so do not run them through target_path.
+    if [ "$src_fmt" = "lavfi" ]; then
+        tsrcfile="$srcfile"
+    else
+        tsrcfile=$(target_path $srcfile)
+    fi
     tencfile=$(target_path $encfile)
     ffmpeg -f $src_fmt $DEC_OPTS $enc_opt_in -i $tsrcfile $additional_input \
            $ENC_OPTS $enc_opt $FLAGS -f $enc_fmt -y $tencfile || return
     do_md5sum $encfile
     echo $(wc -c $encfile)
     ffmpeg $DEC_OPTS $final_decode -i $tencfile $ENC_OPTS $FLAGS $final_encode \
-        -f framecrc - || return
+        -f $final_encode_muxer - || return
     test -z "$ffprobe_opts" || \
-        run ffprobe${PROGSUF}${EXECSUF} -bitexact $ffprobe_opts $tencfile || return
+        run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads $ffprobe_opts $tencfile || return
+}
+
+dv_720p_sparse_audio(){
+    full="${outdir}/${test}-full.dv"
+    sparse="${outdir}/${test}-sparse.dv"
+    joined="${outdir}/${test}-joined.dv"
+    remuxed="${outdir}/${test}-remuxed.dv"
+    graph='testsrc2=s=960x720:r=24,format=yuv422p'
+    test "$keep" -ge 1 || cleanfiles="$cleanfiles $full $sparse $joined $remuxed"
+    for i in 1 2 3 4; do
+        graph="$graph;sine=r=48000:f=$((997*i)),aresample=ochl=stereo"
+    done
+    ffmpeg -filter_complex "$graph" -frames:v 2 -c:v dvvideo -threads:v 1 \
+           -dct int -enc_time_base:v 1/50 -c:a pcm_s16le $FLAGS -f dv -y "$(target_path "$full")" || return
+    ffmpeg -i "$(target_path "$full")" -map 0:v -map 0:a:0 -map 0:a:1 -c copy \
+           $FLAGS -f dv -y "$(target_path "$sparse")" || return
+    cat "$full" "$sparse" > "$joined" || return
+    # In a second sparse pair, mark the first picture's two stereo pairs
+    # invalid without changing AF SIZE. The second picture is still empty.
+    seq=0
+    while test "$seq" -lt 24; do
+        aaux_mode=$((seq * 12000 + 6 * 80 + 5 + (1 - seq % 2) * 3 * 16 * 80))
+        patch_bytes "$sparse" "$aaux_mode" '\0037' || return
+        seq=$((seq + 1))
+    done
+    cat "$sparse" "$full" >> "$joined" || return
+    ffmpeg -i "$(target_path "$joined")" -map 0 -c copy $FLAGS -f dv \
+           -y "$(target_path "$remuxed")" || return
+    framecrc -i "$(target_path "$remuxed")" -map 0 -c copy
 }
 
 stream_demux(){
@@ -287,7 +440,7 @@ stream_demux(){
     ffmpeg $DEC_OPTS -f $src_fmt $src_opts -i $tsrcfile $ENC_OPTS $FLAGS $enc_opts \
         -f framecrc - || return
     test -z "$ffprobe_opts" || \
-        run ffprobe${PROGSUF}${EXECSUF} -bitexact $ffprobe_opts $tsrcfile || return
+        run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads $ffprobe_opts $tsrcfile || return
 }
 
 stream_remux(){
@@ -305,10 +458,12 @@ stream_remux(){
     tencfile=$(target_path $encfile)
     ffmpeg -f $src_fmt $src_opts -i $tsrcfile $stream_maps -codec copy $FLAGS \
         -f $enc_fmt -y $tencfile || return
+    do_md5sum $encfile
+    echo $(wc -c $encfile)
     ffmpeg $DEC_OPTS $final_decode -i $tencfile $ENC_OPTS $FLAGS $final_encode \
         -f framecrc - || return
     test -z "$ffprobe_opts" || \
-        run ffprobe${PROGSUF}${EXECSUF} -bitexact $ffprobe_opts $tencfile || return
+        run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads $ffprobe_opts $tencfile || return
 }
 
 # this function is for testing external encoders,
@@ -325,7 +480,7 @@ enc_external(){
     test "$keep" -ge 1 || cleanfiles="$cleanfiles $encfile"
 
     ffmpeg -i $srcfile $enc_opt -f $enc_fmt -y $encfile || return
-    run ffprobe${PROGSUF}${EXECSUF} -bitexact $probe_opt $encfile || return
+    run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads $probe_opt $encfile || return
 }
 
 # FIXME: There is a certain duplication between the avconv-related helper
@@ -406,9 +561,12 @@ lavf_container_fate()
     file=${outdir}/lavf.$t
     cleanfiles="$cleanfiles $file"
     input="${target_samples}/$1"
+    ffprobe_opts=$5
     do_avconv $file -auto_conversion_filters $DEC_OPTS $2 -i "$input" \
               "$ENC_OPTS -metadata title=lavftest" $3 -vcodec copy -acodec copy || return
     do_avconv_crc $file -auto_conversion_filters $DEC_OPTS -i $target_path/$file $4
+    test -z "$ffprobe_opts" || \
+        run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads $ffprobe_opts $file || return
 }
 
 lavf_image(){
@@ -444,6 +602,21 @@ lavf_image2pipe(){
     do_avconv_crc $file -auto_conversion_filters $DEC_OPTS -f image2pipe -i $target_path/$file
 }
 
+img2_update_filemtime(){
+    outdir="tests/data/lavf"
+    file=${outdir}/img2_mtime_%03d.pgm
+    cleanfiles="$cleanfiles ${outdir}/img2_mtime_001.pgm ${outdir}/img2_mtime_002.pgm ${outdir}/img2_mtime_003.pgm"
+    ffmpeg -f lavfi -i "color=c=black:s=2x2:r=1:d=3,format=gray8" \
+           -c:v pgm \
+           -metadata creation_time="2024-01-01T00:00:00.000000Z" \
+           -update_filemtime 1 \
+           -y $file || return
+    probe -f image2 -ts_from_file sec \
+          -show_entries packet=pts \
+          -of csv=p=0 \
+          -i $file
+}
+
 lavf_video(){
     t="${test#lavf-}"
     outdir="tests/data/lavf"
@@ -458,8 +631,9 @@ refcmp_metadata(){
     refcmp=$1
     pixfmt=$2
     fuzz=${3:-0.001}
+    filter=${4:-avgblur=4}
     ffmpeg -auto_conversion_filters $FLAGS $ENC_OPTS \
-        -lavfi "testsrc2=size=300x200:rate=1:duration=5,format=${pixfmt},split[ref][tmp];[tmp]avgblur=4[enc];[enc][ref]${refcmp},metadata=print:file=-" \
+        -lavfi "testsrc2=size=300x200:rate=1:duration=5,format=${pixfmt},split[ref][tmp];[tmp]${filter}[enc];[enc][ref]${refcmp},metadata=print:file=-" \
         -f null /dev/null | awk -v ref=${ref} -v fuzz=${fuzz} -f ${base}/refcmp-metadata.awk -
 }
 
@@ -645,16 +819,41 @@ concat(){
 
     concatfile="${outdir}/${test}.ffconcat"
     packetfile="${outdir}/${test}.ffprobe"
-    cleanfiles="$concatfile $packetfile"
+    cleanfiles="$cleanfiles $concatfile $packetfile"
 
     awk "{gsub(/%SRCFILE%/, \"$sample\"); print}" $template > $concatfile
 
     if [ "$mode" = "md5" ]; then
-        run ffprobe${PROGSUF}${EXECSUF} -bitexact -show_streams -show_packets -safe 0 $extra_args $(target_path $concatfile) | tr -d '\r' > $packetfile
+        run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads -show_streams -show_packets -safe 0 $extra_args $(target_path $concatfile) | tr -d '\r' > $packetfile
         do_md5sum $packetfile
     else
-        run ffprobe${PROGSUF}${EXECSUF} -bitexact -show_streams -show_packets -of compact=p=0:nk=1 -safe 0 $extra_args $(target_path $concatfile)
+        run ffprobe${PROGSUF}${EXECSUF} -bitexact -threads $threads -show_streams -show_packets -of compact=p=0:nk=1 -safe 0 $extra_args $(target_path $concatfile)
     fi
+}
+
+seek_concat(){
+    template=$1
+    sample=$2
+    shift 2
+
+    concatfile="${outdir}/${test}.ffconcat"
+    cleanfiles="$cleanfiles $concatfile"
+
+    awk "{gsub(/%SRCFILE%/, \"$sample\"); print}" $template > $concatfile
+    run libavformat/tests/seek${EXECSUF} $(target_path $concatfile) -safe 0 "$@"
+}
+
+seek_staggered(){
+    sample=$1
+    offset=$2
+    shift 2
+
+    file="${outdir}/${test}.mov"
+    cleanfiles="$cleanfiles $file"
+
+    ffmpeg -i $sample -itsoffset $offset -i $sample -map 0:a -map 1:a -c copy \
+        -fflags +bitexact -f mov -y $(target_path $file) || return
+    run libavformat/tests/seek${EXECSUF} $(target_path $file) "$@"
 }
 
 venc_data(){
@@ -664,6 +863,18 @@ venc_data(){
     run tools/venc_data_dump${EXECSUF} ${file} ${stream} ${frames} ${threads} ${thread_type}
 }
 
+generic_tags(){
+    src_fmt="$1"
+    srcfile="$2"
+    enc_fmt="$3"
+    enc_codec="$4"
+    extra_args="${5:-}"
+    transcode "$src_fmt" "$srcfile" "$enc_fmt" \
+        "-c:a $enc_codec $extra_args" \
+        "-c copy" \
+        "-show_entries format_tags"
+}
+
 null(){
     :
 }
@@ -671,6 +882,9 @@ null(){
 # Disable globbing: command arguments may contain globbing characters and
 # must be kept verbatim
 set -f
+
+# A pipeline fails when any of its commands fails, if the shell supports it
+(set -o pipefail) 2>/dev/null && set -o pipefail
 
 exec 3>&2
 eval $command >"$outfile" 2>$errfile
@@ -720,7 +934,8 @@ fi
 
 if test $err = 0; then
     if test $keep -lt 2; then
-        rm -f $outfile $errfile $cmpfile $cleanfiles
+        set +f
+        rm -f "$outfile" "$errfile" "$cmpfile" $cleanfiles
     fi
 elif test $gen = "no"; then
     echo "Test $test failed. Look at $errfile for details."
