@@ -1,6 +1,6 @@
 /*
  * Sony ADS decoder
- * Copyright (c) 2025 Laniel Riddick
+ * Copyright (c) 2026 Laniel Riddick
  *
  * This file is part of FFmpeg.
  *
@@ -21,16 +21,14 @@
 
 /**
  * @file
- * Sony ADS decoder, (AD)PCM format found in PlayStation 2, PSP, and Xbox video
- * streams
+ * Sony ADS decoder, 16-bit PCM audio format found in PlayStation 2 MPEG-PS
+ * video streams.
  */
 
 #include "codec_internal.h"
 #include "decode.h"
 #include "libavutil/intreadwrite.h"
 #include "libavutil/mem.h"
-
-#include <stdio.h>
 
 // https://archive.org/details/ps2str_v1.08_2001
 
@@ -45,23 +43,10 @@ typedef struct ADSContext {
   int leftover_size;
 } ADSContext;
 
-static void dump_block(const uint8_t *block, int size, int block_size) {
-  for (int i = 0; i < size; i++) {
-    printf("%02x ", block[i]);
-
-    if ((i + 1) % 16 == 0 || i == size - 1)
-      printf("\n");
-
-    if ((i + 1) % (block_size / 2) == 0)
-      printf("\n\n");
-  }
-  printf("\n--- END ---\n");
-}
-
 static int ads_parse_header(AVCodecContext *avctx, ADSContext *s,
                             const uint8_t *src, int size) {
-  if (!memcmp(src + 3, "SShd", 4) && !memcmp(src + 0x23, "SSbd", 4)) {
-    const uint8_t *hdr = src + 3;
+  if (!memcmp(src, "SShd", 4) && !memcmp(src + 0x20, "SSbd", 4)) {
+    const uint8_t *hdr = src;
 
     s->codec = AV_RL32(hdr + 0x08);
     s->frequency = AV_RL32(hdr + 0x0C);
@@ -73,30 +58,19 @@ static int ads_parse_header(AVCodecContext *avctx, ADSContext *s,
       return AVERROR_INVALIDDATA;
 
     avctx->sample_rate = s->frequency;
-    avctx->sample_fmt = AV_SAMPLE_FMT_S16P;
+    avctx->sample_fmt = AV_SAMPLE_FMT_S16;
 
     av_channel_layout_default(&avctx->ch_layout, s->channels);
     avctx->block_align = s->channels * 16 / 8;
 
-    return 0x2B;
+    return 0x28;
   }
   return AVERROR_INVALIDDATA;
 }
 
-static int ads_decode_init(AVCodecContext *avctx) {
-  ADSContext *s = avctx->priv_data;
-  memset(s, 0, sizeof(*s));
-  s->leftover = NULL;
-  s->leftover_size = 0;
-  return 0;
-}
-
 static int ads_decode_close(AVCodecContext *avctx) {
   ADSContext *s = avctx->priv_data;
-  if (s->leftover) {
-    av_free(s->leftover);
-    s->leftover = NULL;
-  }
+  av_freep(&s->leftover);
   return 0;
 }
 
@@ -105,7 +79,6 @@ static int ads_decode_frame(AVCodecContext *avctx, AVFrame *frame,
   ADSContext *s = avctx->priv_data;
   const uint8_t *src = avpkt->data;
   int size = avpkt->size;
-  int pkt_size = avpkt->size;
   *got_frame_ptr = 0;
 
   if (!s->codec && size >= 0x28) {
@@ -133,8 +106,7 @@ static int ads_decode_frame(AVCodecContext *avctx, AVFrame *frame,
     memcpy(buffer + s->leftover_size, src, size);
     src = buffer;
     size = buffer_size;
-    av_free(s->leftover);
-    s->leftover = NULL;
+    av_freep(&s->leftover);
     s->leftover_size = 0;
   }
 
@@ -144,25 +116,23 @@ static int ads_decode_frame(AVCodecContext *avctx, AVFrame *frame,
   frame->nb_samples = blocks_in_packet * samples_per_block_ch;
 
   if (frame->nb_samples <= 0) {
-    if (buffer)
-      av_free(buffer);
+    av_free(buffer);
     return AVERROR_INVALIDDATA;
   }
 
-  if (ff_get_buffer(avctx, frame, 0) < 0) {
-    if (buffer)
-      av_free(buffer);
-    return AVERROR(ENOMEM);
+  int ret = ff_get_buffer(avctx, frame, 0);
+  if (ret < 0) {
+    av_free(buffer);
+    return ret;
   }
 
   const uint8_t *src_ptr = src;
-
+  int16_t *dst = (int16_t *)frame->data[0];
   for (int b = 0; b < blocks_in_packet; b++) {
-    for (int ch = 0; ch < s->channels; ch++) {
-      int16_t *dst_ch = (int16_t *)frame->data[ch];
-      for (int i = 0; i < samples_per_block_ch; i++) {
+    for (int i = 0; i < samples_per_block_ch; i++) {
+      for (int ch = 0; ch < s->channels; ch++) {
         const uint8_t *sample_ptr = src_ptr + ch * s->interleave + i * 2;
-        dst_ch[i + b * samples_per_block_ch] = AV_RL16(sample_ptr);
+        *dst++ = AV_RL16(sample_ptr);
       }
     }
     src_ptr += bytes_per_block;
@@ -170,59 +140,28 @@ static int ads_decode_frame(AVCodecContext *avctx, AVFrame *frame,
 
   int leftover_bytes = size - bytes_to_process;
   if (leftover_bytes > 0) {
-    if (s->leftover)
-      av_free(s->leftover);
     s->leftover = av_malloc(leftover_bytes);
     if (!s->leftover) {
-      if (buffer)
-        av_free(buffer);
+      av_free(buffer);
       return AVERROR(ENOMEM);
     }
     memcpy(s->leftover, src + bytes_to_process, leftover_bytes);
     s->leftover_size = leftover_bytes;
-  } else {
-    if (s->leftover)
-      av_free(s->leftover);
-    s->leftover = NULL;
-    s->leftover_size = 0;
   }
 
-  if (buffer)
-    av_free(buffer);
+  av_free(buffer);
 
   *got_frame_ptr = 1;
-  return pkt_size;
+  return avpkt->size;
 }
 
-const FFCodec ff_ads_decoder = {
-    .p.name = "ads",
-    CODEC_LONG_NAME("Sony ADS (PS2)"),
-    .p.type = AVMEDIA_TYPE_AUDIO,
-    .p.id = AV_CODEC_ID_ADS,
-    .priv_data_size = sizeof(ADSContext),
-    .init = ads_decode_init,
-    .close = ads_decode_close,
-    FF_CODEC_DECODE_CB(ads_decode_frame),
-    .p.capabilities = AV_CODEC_CAP_CHANNEL_CONF | AV_CODEC_CAP_DR1,
-    .caps_internal = FF_CODEC_CAP_INIT_CLEANUP |
-                     FF_CODEC_CAP_SKIP_FRAME_FILL_PARAM |
-                     FF_CODEC_CAP_SETS_FRAME_PROPS,
-    CODEC_SAMPLEFMTS(AV_SAMPLE_FMT_S16P)};
-
-// avframe->pts =
-// FF_CODEC_CAP_SETS_PKT_DTS
-// avpriv_set_pts_info(st, 64, 1, st->codecpar->sample_rate);
-// dump_block(src_ptr, bytes_to_process, bytes_per_block);
-
-/*
-int16_t *dst = (int16_t *)frame->data[0];
-for (int b = 0; b < blocks_in_packet; b++) {
-  for (int i = 0; i < samples_per_block_ch; i++) {
-    for (int ch = 0; ch < s->channels; ch++) {
-      const uint8_t *sample_ptr = src_ptr + ch * s->interleave + i * 2;
-      *dst++ = AV_RL16(sample_ptr);
-    }
-  }
-  src_ptr += bytes_per_block;
-}
-*/
+const FFCodec ff_ads_decoder = {.p.name = "ads",
+                                CODEC_LONG_NAME("Sony ADS (PS2)"),
+                                .p.type = AVMEDIA_TYPE_AUDIO,
+                                .p.id = AV_CODEC_ID_ADS,
+                                .priv_data_size = sizeof(ADSContext),
+                                .close = ads_decode_close,
+                                FF_CODEC_DECODE_CB(ads_decode_frame),
+                                .p.capabilities = AV_CODEC_CAP_CHANNEL_CONF |
+                                                  AV_CODEC_CAP_DR1,
+                                CODEC_SAMPLEFMTS(AV_SAMPLE_FMT_S16)};
