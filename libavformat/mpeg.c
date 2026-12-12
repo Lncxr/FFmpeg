@@ -632,11 +632,11 @@ redo:
       return ret;
     avio_seek(s->pb, -ret, SEEK_CUR);
 
-    if ((buf[0] & 0xFE) == 0xA0)
-      if (!memcmp(buf + 3, "SShd", 4) && !memcmp(buf + 0x23, "SSbd", 4)) {
-        type = AVMEDIA_TYPE_AUDIO;
-        codec_id = AV_CODEC_ID_ADS;
-      }
+    if ((buf[0] & 0xFE) != 0xA0 || memcmp(buf + 3, "SShd", 4) ||
+        memcmp(buf + 0x23, "SSbd", 4))
+      goto skip;
+    type = AVMEDIA_TYPE_AUDIO;
+    codec_id = AV_CODEC_ID_ADS;
   } else {
 skip:
         /* skip packet */
@@ -662,6 +662,13 @@ skip:
 found:
     if (st->discard >= AVDISCARD_ALL)
         goto skip;
+    if (st->codecpar->codec_id == AV_CODEC_ID_ADS) {
+        /* *Must* skip per-packet substream headers (0xA0-0xA7 for PCM audio) */
+        if (len < 3)
+            goto skip;
+        avio_skip(s->pb, 3);
+        len -= 3;
+    }
     if (startcode >= 0xa0 && startcode <= 0xaf) {
       if (st->codecpar->codec_id == AV_CODEC_ID_MLP) {
             if (len < 6)
