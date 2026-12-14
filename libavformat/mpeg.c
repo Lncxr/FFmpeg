@@ -130,8 +130,14 @@ typedef struct MpegDemuxContext {
     int dvd;
     int imkh_cctv;
     int raw_ac3;
-    int64_t ads_header_pos;
 } MpegDemuxContext;
+
+/* TODO: Review-move elsewhere */
+#define ADS_STREAM_ID_FLAG 0x1000000
+
+typedef struct ADSStream {
+    int64_t header_pos;
+} ADSStream;
 
 static int mpegps_read_header(AVFormatContext *s)
 {
@@ -140,7 +146,6 @@ static int mpegps_read_header(AVFormatContext *s)
     int64_t last_pos = avio_tell(s->pb);
 
     m->header_state = 0xff;
-    m->ads_header_pos = -1;
     s->ctx_flags   |= AVFMTCTX_NOHEADER;
 
     avio_get_str(s->pb, 6, buffer, sizeof(buffer));
@@ -461,6 +466,19 @@ redo:
             }
         } else {
             len--;
+            if (startcode == 0xff && len >= 3) {
+                uint8_t prefix[3];
+
+                ret = ffio_ensure_seekback(s->pb, sizeof(prefix));
+                if (ret < 0)
+                    return ret;
+                ret = ffio_read_size(s->pb, prefix, sizeof(prefix));
+                if (ret < 0)
+                    return ret;
+                avio_skip(s->pb, -ret);
+                if ((prefix[0] & 0xfe) == 0xa0)
+                    startcode = ADS_STREAM_ID_FLAG | AV_RB24(prefix);
+            }
         }
     }
     if (len < 0)
@@ -486,6 +504,7 @@ redo:
 static int mpegps_read_packet(AVFormatContext *s, AVPacket *pkt)
 {
     MpegDemuxContext *m = s->priv_data;
+    ADSStream *ads;
     AVStream *st;
     FFStream *sti;
     int len, startcode, i, es_type, ret;
@@ -498,6 +517,7 @@ static int mpegps_read_packet(AVFormatContext *s, AVPacket *pkt)
     int64_t pts, dts, dummy_pos; // dummy_pos is needed for the index building to work
 
 redo:
+    ads_rate = 0;
     len = mpegps_read_pes_header(s, &dummy_pos, &startcode, &pts, &dts);
     if (len < 0)
         return len;
@@ -545,7 +565,7 @@ redo:
             goto found;
     }
 
-    es_type = m->psm_es_type[startcode & 0xff];
+    es_type = startcode & ADS_STREAM_ID_FLAG ? 0 : m->psm_es_type[startcode & 0xff];
     if (es_type == STREAM_TYPE_VIDEO_MPEG1) {
         codec_id = AV_CODEC_ID_MPEG2VIDEO;
         type     = AVMEDIA_TYPE_VIDEO;
@@ -643,7 +663,7 @@ redo:
     } else if (startcode == 0x69 || startcode == 0x49) {
         type     = AVMEDIA_TYPE_SUBTITLE;
         codec_id = AV_CODEC_ID_IVTV_VBI;
-    } else if (startcode == 0xff) {
+    } else if (startcode & ADS_STREAM_ID_FLAG) {
         unsigned char buf[3 + 0x28];
         uint32_t ads_codec, rate, channels, interleave;
         if (len < sizeof(buf))
@@ -656,8 +676,7 @@ redo:
             return ret;
         avio_skip(s->pb, -ret);
 
-        if ((buf[0] & 0xFE) != 0xA0 || memcmp(buf + 3, "SShd", 4) ||
-            memcmp(buf + 0x23, "SSbd", 4))
+        if (memcmp(buf + 3, "SShd", 4) || memcmp(buf + 0x23, "SSbd", 4))
             goto skip;
         ads_codec = AV_RL32(buf + 3 + 0x08);
         if (ads_codec != 1 && ads_codec != 0x10) {
@@ -684,18 +703,27 @@ skip:
         goto redo;
     }
     /* no stream found: add a new stream */
+    ads = NULL;
+    if (ads_rate) {
+        ads = av_malloc(sizeof(*ads));
+        if (!ads)
+            return AVERROR(ENOMEM);
+        ads->header_pos = dummy_pos;
+    }
     st = avformat_new_stream(s, NULL);
-    if (!st)
+    if (!st) {
+        av_free(ads);
         goto skip;
+    }
     sti = ffstream(st);
     st->id                = startcode;
     st->codecpar->codec_type = type;
     st->codecpar->codec_id   = codec_id;
     if (ads_rate) {
+        st->priv_data = ads;
         st->codecpar->sample_rate = ads_rate;
         av_channel_layout_default(&st->codecpar->ch_layout, ads_channels);
         st->codecpar->block_align = ads_block_align;
-        m->ads_header_pos = dummy_pos;
     }
     if (   st->codecpar->codec_id == AV_CODEC_ID_PCM_MULAW
         || st->codecpar->codec_id == AV_CODEC_ID_PCM_ALAW) {
@@ -708,10 +736,9 @@ skip:
 found:
     if (st->discard >= AVDISCARD_ALL)
         goto skip;
-    if (startcode == 0xff &&
-        (st->codecpar->codec_id == AV_CODEC_ID_ADPCM_PSX ||
-         st->codecpar->codec_id == AV_CODEC_ID_PCM_S16LE_PLANAR)) {
-        int header_size = dummy_pos == m->ads_header_pos ? 0x28 : 0;
+    if (startcode & ADS_STREAM_ID_FLAG) {
+        ADSStream *ads = st->priv_data;
+        int header_size = dummy_pos == ads->header_pos ? 0x28 : 0;
         if (len < 3 + header_size)
             goto skip;
         avio_skip(s->pb, 3 + header_size);
