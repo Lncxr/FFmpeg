@@ -2,6 +2,11 @@ FATE_LIBAVCODEC-$(CONFIG_AC3DSP) += fate-ac3-bit-allocation
 fate-ac3-bit-allocation: libavcodec/tests/ac3$(EXESUF)
 fate-ac3-bit-allocation: CMD = run libavcodec/tests/ac3$(EXESUF)
 
+FATE_LIBAVCODEC-$(call ALLYES, ADPCM_IMA_RSSD_DECODER ADPCM_PSX_PARSER) += fate-adpcm-ima-rssd
+fate-adpcm-ima-rssd: libavcodec/tests/adpcm_ima_rssd$(EXESUF)
+fate-adpcm-ima-rssd: CMD = run libavcodec/tests/adpcm_ima_rssd$(EXESUF)
+fate-adpcm-ima-rssd: CMP = null
+
 FATE_LIBAVCODEC-$(CONFIG_AV1_VAAPI_ENCODER) += fate-av1-levels
 fate-av1-levels: libavcodec/tests/av1_levels$(EXESUF)
 fate-av1-levels: CMD = run libavcodec/tests/av1_levels$(EXESUF)

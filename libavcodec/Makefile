@@ -1402,6 +1402,7 @@ TESTPROGS = avcodec                                                     \
             packet_side_data_handle                                     \
 
 TESTPROGS-$(CONFIG_AC3DSP)                += ac3
+TESTPROGS-$(CONFIG_ADPCM_IMA_RSSD_DECODER) += adpcm_ima_rssd
 TESTPROGS-$(CONFIG_APV_DECODER)           += apv
 TESTPROGS-$(CONFIG_AV1_VAAPI_ENCODER)     += av1_levels
 TESTPROGS-$(CONFIG_CABAC)                 += cabac

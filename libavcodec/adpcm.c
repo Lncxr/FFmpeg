@@ -592,7 +592,6 @@ static inline int16_t adpcm_ima_wav_expand_nibble(ADPCMChannelStatus *c, GetBitC
     return (int16_t)c->predictor;
 }
 
-/* TODO: https://wiki.multimedia.cx/index.php/IMA_ADPCM */
 int16_t ff_adpcm_ima_qt_expand_nibble(ADPCMChannelStatus *c, int nibble)
 {
     int step_index;
@@ -1997,7 +1996,6 @@ static int adpcm_decode_frame(AVCodecContext *avctx, AVFrame *frame,
                 int16_t *out = samples_p[channel] + offset; 
                 for (int i = 0; i < channel_bytes; i++) {
                     int v = bytestream2_get_byteu(&gb);
-
                     /* Decode *both* nibbles per channel */
                     /* https://wiki.multimedia.cx/index.php/IMA_ADPCM */
                     *out++ = ff_adpcm_ima_qt_expand_nibble(cs, v >> 4);
