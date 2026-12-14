@@ -321,7 +321,8 @@ static av_cold int adpcm_decode_init(AVCodecContext * avctx)
             return AVERROR_INVALIDDATA;
         break;
     case AV_CODEC_ID_ADPCM_PSXC:
-        max_channels = 8;
+    case AV_CODEC_ID_ADPCM_IMA_RSSD:
+        /* max_channels = 8; */
         if (avctx->ch_layout.nb_channels <= 0 || avctx->block_align <= 0 ||
             avctx->block_align % avctx->ch_layout.nb_channels)
             return AVERROR_INVALIDDATA;
@@ -390,6 +391,7 @@ static av_cold int adpcm_decode_init(AVCodecContext * avctx)
     case AV_CODEC_ID_ADPCM_DTK:
     case AV_CODEC_ID_ADPCM_PSX:
     case AV_CODEC_ID_ADPCM_PSXC:
+    case AV_CODEC_ID_ADPCM_IMA_RSSD:
     case AV_CODEC_ID_ADPCM_SANYO:
     case AV_CODEC_ID_ADPCM_MTAF:
     case AV_CODEC_ID_ADPCM_ARGO:
@@ -1511,6 +1513,11 @@ static int get_nb_samples(AVCodecContext *avctx, GetByteContext *gb,
     case AV_CODEC_ID_ADPCM_PSXC:
         nb_samples = ((buf_size - 1) / ch) * 2;
         break;
+    case AV_CODEC_ID_ADPCM_IMA_RSSD:
+        if (buf_size % avctx->block_align)
+            return AVERROR_INVALIDDATA;
+        nb_samples = buf_size / ch * 2;
+        break;
     case AV_CODEC_ID_ADPCM_RHETOREX:
         nb_samples = buf_size * 2;
         break;
@@ -1979,6 +1986,13 @@ static int adpcm_decode_frame(AVCodecContext *avctx, AVFrame *frame,
                 *samples++ = adpcm_ima_expand_nibble(cs, v >> 4  , 3);
                 *samples++ = adpcm_ima_expand_nibble(cs, v & 0x0F, 3);
             }
+        }
+        ) /* End of CASE */
+    CASE(ADPCM_IMA_RSSD,
+        for (int n = 0; n < nb_samples; n++) {
+            int v = bytestream2_get_byteu(&gb);
+            samples_p[0][n] = ff_adpcm_ima_qt_expand_nibble(&c->status[0], v >> 4);
+            samples_p[1][n] = ff_adpcm_ima_qt_expand_nibble(&c->status[1], v & 0x0f);
         }
         ) /* End of CASE */
     CASE(ADPCM_IMA_APC,
@@ -3143,6 +3157,7 @@ ADPCM_DECODER(ADPCM_IMA_OKI,     adpcm_ima_oki,     "ADPCM IMA Dialogic OKI")
 ADPCM_DECODER(ADPCM_IMA_PDA,     adpcm_ima_pda,     "ADPCM IMA PlayDate")
 ADPCM_DECODER(ADPCM_IMA_QT,      adpcm_ima_qt,      "ADPCM IMA QuickTime")
 ADPCM_DECODER(ADPCM_IMA_RAD,     adpcm_ima_rad,     "ADPCM IMA Radical")
+ADPCM_DECODER(ADPCM_IMA_RSSD,    adpcm_ima_rssd,    "ADPCM IMA Rockstar San Diego")
 ADPCM_DECODER(ADPCM_IMA_SSI,     adpcm_ima_ssi,     "ADPCM IMA Simon & Schuster Interactive")
 ADPCM_DECODER(ADPCM_IMA_SMJPEG,  adpcm_ima_smjpeg,  "ADPCM IMA Loki SDL MJPEG")
 ADPCM_DECODER(ADPCM_IMA_ALP,     adpcm_ima_alp,     "ADPCM IMA High Voltage Software ALP")

@@ -705,8 +705,8 @@ library:
     @tab muxed audio and video, VCD format supported
 @item MPEG-PS (program stream)  @tab X @tab X
     @tab also known as @code{VOB} file, SVCD and DVD format supported.
-         Additionally supports ADS PCM and PSX ADPCM in private streams with
-         @code{0xa0} or @code{0xa1} headers.
+         Additional support for Sony ADS containing private PCM, PSX ADPCM,
+         and Rockstar IMA ADPCM audio streams.
 @item MPEG-TS (transport stream) @tab X @tab X
     @tab also known as DVB Transport Stream
 @item MPEG-4                    @tab X @tab X
@@ -1373,6 +1373,7 @@ following image formats are supported:
 @item ADPCM IMA Duck DK4     @tab     @tab  X
     @tab Used in some Sega Saturn console games.
 @item ADPCM IMA Radical      @tab     @tab  X
+@item ADPCM IMA Rockstar San Diego @tab @tab X
 @item ADPCM IMA Xbox         @tab     @tab  X
 @item ADPCM Microsoft        @tab  X  @tab  X
 @item ADPCM MS IMA           @tab  X  @tab  X

@@ -689,6 +689,7 @@ extern const FFCodec ff_adpcm_ima_pda_decoder;
 extern const FFCodec ff_adpcm_ima_qt_encoder;
 extern const FFCodec ff_adpcm_ima_qt_decoder;
 extern const FFCodec ff_adpcm_ima_rad_decoder;
+extern const FFCodec ff_adpcm_ima_rssd_decoder;
 extern const FFCodec ff_adpcm_ima_ssi_decoder;
 extern const FFCodec ff_adpcm_ima_ssi_encoder;
 extern const FFCodec ff_adpcm_ima_smjpeg_decoder;

@@ -21,9 +21,8 @@
 
 /**
  * @file
- * Sony PlayStation audio block parser.
- * Reassembles interleaved PCM and PSX ADPCM blocks split across packets,
- * including ADS audio in MPEG-PS video streams.
+ * Sony PlayStation ADS block parser.
+ * Reassembles interleaved PCM, PSX ADPCM, and IMA ADPCM blocks split across packets.
  */
 
 #include "parser.h"
@@ -36,14 +35,15 @@ static int psx_parse(AVCodecParserContext *s, AVCodecContext *avctx,
   int block = avctx->block_align;
   int channels = avctx->ch_layout.nb_channels;
   int pcm = avctx->codec_id == AV_CODEC_ID_PCM_S16LE_PLANAR;
-  int frame_size = pcm ? 2 : 16;
-  int frame_samples = pcm ? 1 : 28;
+  int ima = avctx->codec_id == AV_CODEC_ID_ADPCM_IMA_RSSD;
+  int frame_size = pcm ? 2 : ima ? 1 : 16;
+  int frame_samples = pcm ? 1 : ima ? 2 : 28;
   int block_samples, next;
 
   if (s->flags & PARSER_FLAG_COMPLETE_FRAMES) {
     if (channels > 0 && channels <= 8)
-      s->duration = FFMIN((int64_t)buf_size / (frame_size * channels) * frame_samples,
-                          INT_MAX);
+      s->duration = FFMIN(
+          (int64_t)buf_size / (frame_size * channels) * frame_samples, INT_MAX);
     *out = buf;
     *out_size = buf_size;
     return buf_size;
@@ -69,7 +69,7 @@ static int psx_parse(AVCodecParserContext *s, AVCodecContext *avctx,
 
   if (pc->index)
     next = block - pc->index;
-  else if (pcm)
+  else if (pcm || ima)
     next = block;
   else
     next = FFMIN(buf_size / block, INT_MAX / block_samples) * block;
@@ -81,9 +81,13 @@ static int psx_parse(AVCodecParserContext *s, AVCodecContext *avctx,
     *out_size = 0;
     return buf_size;
   }
+  /* TODO: Find an example of this - possibly a non-issue */
+  // if (buf_size % block) {
+  //   av_log(avctx, AV_LOG_WARNING, "Discarding incomplete PlayStation audio block\n");
+  //   buf_size -= buf_size % block;
   if (buf_size % block) {
     av_log(avctx, AV_LOG_ERROR, "Incomplete PlayStation audio block\n");
-    if (pcm) {
+    if (pcm || ima) {
       *out = NULL;
       *out_size = 0;
       return next;
@@ -96,7 +100,8 @@ static int psx_parse(AVCodecParserContext *s, AVCodecContext *avctx,
 }
 
 const FFCodecParser ff_adpcm_psx_parser = {
-    PARSER_CODEC_LIST(AV_CODEC_ID_ADPCM_PSX, AV_CODEC_ID_PCM_S16LE_PLANAR),
+    PARSER_CODEC_LIST(AV_CODEC_ID_ADPCM_PSX, AV_CODEC_ID_PCM_S16LE_PLANAR,
+                      AV_CODEC_ID_ADPCM_IMA_RSSD),
     .priv_data_size = sizeof(ParseContext),
     .parse = psx_parse,
     .close = ff_parse_close,
