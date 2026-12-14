@@ -1998,7 +1998,7 @@ static int adpcm_decode_frame(AVCodecContext *avctx, AVFrame *frame,
                 for (int i = 0; i < channel_bytes; i++) {
                     int v = bytestream2_get_byteu(&gb);
 
-                    /* Decode *both* nibbles per chanel */
+                    /* Decode *both* nibbles per channel */
                     /* https://wiki.multimedia.cx/index.php/IMA_ADPCM */
                     *out++ = ff_adpcm_ima_qt_expand_nibble(cs, v >> 4);
                     *out++ = ff_adpcm_ima_qt_expand_nibble(cs, v & 0x0f);
