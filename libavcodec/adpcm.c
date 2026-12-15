@@ -10,6 +10,7 @@
  * EA IMA EACS decoder by Peter Ross (pross@xvid.org)
  * EA IMA SEAD decoder by Peter Ross (pross@xvid.org)
  * EA ADPCM XAS decoder by Peter Ross (pross@xvid.org)
+ * IMA ADPCM Rockstar San Diego decoder by Laniel Riddick (lncxr@proton.me)
  * MAXIS EA ADPCM decoder by Robert Marston (rmarston@gmail.com)
  * THP ADPCM decoder by Marco Gerards (mgerards@xs4all.nl)
  * Argonaut Games ADPCM decoder by Zane van Iperen (zane@zanevaniperen.com)
@@ -53,13 +54,6 @@
  * ADPCM decoders
  * Features and limitations:
  *
- * ---------------------------------------------------------
- * TODO: Update for Sony ADS - PSX ADPCM, Rockstar IMA ADPCM
- * https://psi-rockin.github.io/ps2tek/ 
- * https://rewiki.miraheze.org/wiki/PlayStation_PSS_Video
- * https://web.archive.org/web/20020202165958/http://www.geocities.co.jp/Hollywood/4205/doc/PSS.html 
- * https://wiki.multimedia.cx/index.php/IMA_ADPCM (Rockstar)
- * ---------------------------------------------------------
  * 
  * Reference documents:
  * http://wiki.multimedia.cx/index.php?title=Category:ADPCM_Audio_Codecs
@@ -69,6 +63,9 @@
  * XAnim sources (xa_codec.c) http://xanim.polter.net/
  * http://www.cs.ucla.edu/~leec/mediabench/applications.html [dead]
  * SoX source code http://sox.sourceforge.net/
+ * https://psi-rockin.github.io/ps2tek/ 
+ * https://rewiki.miraheze.org/wiki/PlayStation_PSS_Video
+ * https://wiki.multimedia.cx/index.php/IMA_ADPCM
  *
  * CD-ROM XA:
  * http://ku-www.ss.titech.ac.jp/~yatsushi/xaadpcm.html [dead]
@@ -330,7 +327,7 @@ static av_cold int adpcm_decode_init(AVCodecContext * avctx)
         break;
     case AV_CODEC_ID_ADPCM_PSXC:
     case AV_CODEC_ID_ADPCM_IMA_RSSD:
-        /* max_channels = 8; */
+        max_channels = 8;
         if (avctx->ch_layout.nb_channels <= 0 || avctx->block_align <= 0 ||
             avctx->block_align % avctx->ch_layout.nb_channels)
             return AVERROR_INVALIDDATA;
