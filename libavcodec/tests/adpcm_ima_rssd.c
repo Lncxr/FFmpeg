@@ -132,8 +132,6 @@ int main(void) {
     int n = expected[i].sample;
     int lhs = ((int16_t *)frame->extended_data[0])[n];
     int rhs = ((int16_t *)frame->extended_data[1])[n];
-
-    // TODO:
     if (lhs != expected[i].lhs || rhs != expected[i].rhs) {
       av_log(NULL, AV_LOG_ERROR,
              "Failed - sample %d: got %d, %d; expected %d, %d\n", n, lhs, rhs,

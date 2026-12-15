@@ -146,7 +146,6 @@ typedef struct MpegDemuxContext {
     int ads_indexing;
 } MpegDemuxContext;
 
-/* TODO: Review-move elsewhere */
 #define ADS_STREAM_ID_FLAG 0x1000000
 
 static int mpegps_read_header(AVFormatContext *s)
@@ -638,7 +637,6 @@ redo:
         type     = AVMEDIA_TYPE_AUDIO;
         if (m->sofdec > 0) {
             codec_id = AV_CODEC_ID_ADPCM_ADX;
-            // TODO: Review
             // Auto-detect AC-3
             request_probe = 50;
         } else if (m->imkh_cctv && startcode == 0x1c0 && len > 80) {
@@ -933,7 +931,7 @@ end:
     return 0;
 }
 
-/* TODO: State *before* alignment to prevent bleed in PSX ADPCM-IMA ADPCM */
+/* FIXME: State *before* alignment to prevent bleed in PSX ADPCM-IMA ADPCM */
 static int mpegps_ads_align(AVFormatContext *s, AVStream *st, int64_t pos)
 {
     ADSStream *ads = st->priv_data;

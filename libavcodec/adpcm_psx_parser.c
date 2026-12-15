@@ -81,10 +81,6 @@ static int psx_parse(AVCodecParserContext *s, AVCodecContext *avctx,
     *out_size = 0;
     return buf_size;
   }
-  /* TODO: Find an example of this - possibly a non-issue */
-  // if (buf_size % block) {
-  //   av_log(avctx, AV_LOG_WARNING, "Discarding incomplete PlayStation audio block\n");
-  //   buf_size -= buf_size % block;
   if (buf_size % block) {
     av_log(avctx, AV_LOG_ERROR, "Incomplete PlayStation audio block\n");
     if (pcm || ima) {
