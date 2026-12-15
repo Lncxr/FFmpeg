@@ -55,6 +55,10 @@
  *
  * ---------------------------------------------------------
  * TODO: Update for Sony ADS - PSX ADPCM, Rockstar IMA ADPCM
+ * https://psi-rockin.github.io/ps2tek/ 
+ * https://rewiki.miraheze.org/wiki/PlayStation_PSS_Video
+ * https://web.archive.org/web/20020202165958/http://www.geocities.co.jp/Hollywood/4205/doc/PSS.html 
+ * https://wiki.multimedia.cx/index.php/IMA_ADPCM (Rockstar)
  * ---------------------------------------------------------
  * 
  * Reference documents:
