@@ -130,7 +130,8 @@ typedef struct ADSIndex {
 
 typedef struct ADSStream {
     int64_t header_pos;
-    int scan_phase;
+    ADSIndex *index;
+    unsigned int index_count;
     int seek_pending;
     int seek_skip;
 } ADSStream;
@@ -142,10 +143,7 @@ typedef struct MpegDemuxContext {
     int dvd;
     int imkh_cctv;
     int raw_ac3;
-    ADSIndex *pcm_index;
-    unsigned int pcm_index_count;
-    int pcm_index_built;
-    int indexing;
+    int ads_indexing;
 } MpegDemuxContext;
 
 /* TODO: Review-move elsewhere */
@@ -495,7 +493,7 @@ redo:
     }
     if (len < 0)
         goto error_redo;
-    if (dts != AV_NOPTS_VALUE && ppos && !m->indexing) {
+    if (dts != AV_NOPTS_VALUE && ppos && !m->ads_indexing) {
         int i;
         for (i = 0; i < s->nb_streams; i++) {
             if (startcode == s->streams[i]->id &&
@@ -513,8 +511,8 @@ redo:
     return len;
 }
 
-static int mpegps_pcm_reposition(AVFormatContext *s);
-static int mpegps_pcm_align(AVFormatContext *s, AVStream *st, int64_t pos);
+static void mpegps_ads_reposition(AVFormatContext *s);
+static int mpegps_ads_align(AVFormatContext *s, AVStream *st, int64_t pos);
 
 static int mpegps_read_packet(AVFormatContext *s, AVPacket *pkt)
 {
@@ -532,9 +530,7 @@ static int mpegps_read_packet(AVFormatContext *s, AVPacket *pkt)
     int64_t pts, dts, dummy_pos; // dummy_pos is needed for the index building to work
 
     if (s->io_repositioned) {
-        ret = mpegps_pcm_reposition(s);
-        if (ret < 0)
-            return ret;
+        mpegps_ads_reposition(s);
         s->io_repositioned = 0;
     }
 
@@ -642,6 +638,7 @@ redo:
         type     = AVMEDIA_TYPE_AUDIO;
         if (m->sofdec > 0) {
             codec_id = AV_CODEC_ID_ADPCM_ADX;
+            // TODO: Review
             // Auto-detect AC-3
             request_probe = 50;
         } else if (m->imkh_cctv && startcode == 0x1c0 && len > 80) {
@@ -710,7 +707,7 @@ redo:
         rate = AV_RL32(buf + 3 + 0x0c);
         channels = AV_RL32(buf + 3 + 0x10);
         interleave = AV_RL32(buf + 3 + 0x14);
-        /* Rockstar videos identify IMA ADPCM using PCM header values. */
+        /* Sanity check Rockstar IMA ADPCM using PCM header values */
         ima = pcm && rate == 12000 && interleave == 0x200;
         if (ima) {
             rate = 48000;
@@ -755,11 +752,6 @@ skip:
         st->codecpar->sample_rate = ads_rate;
         av_channel_layout_default(&st->codecpar->ch_layout, ads_channels);
         st->codecpar->block_align = ads_block_align;
-        if (codec_id == AV_CODEC_ID_PCM_S16LE_PLANAR && m->pcm_index_built) {
-            av_freep(&m->pcm_index);
-            m->pcm_index_count = 0;
-            m->pcm_index_built = 0;
-        }
     }
     if (   st->codecpar->codec_id == AV_CODEC_ID_PCM_MULAW
         || st->codecpar->codec_id == AV_CODEC_ID_PCM_ALAW) {
@@ -779,19 +771,17 @@ found:
             goto skip;
         avio_skip(s->pb, 3 + header_size);
         len -= 3 + header_size;
-        if (st->codecpar->codec_id == AV_CODEC_ID_PCM_S16LE_PLANAR) {
-            if (ads->seek_pending && (ret = mpegps_pcm_align(s, st, dummy_pos)) < 0)
-                return ret;
-            if (ads->seek_skip) {
-                int skip = FFMIN(len, ads->seek_skip);
-                int64_t next = avio_skip(s->pb, skip);
-                if (next < 0)
-                    return next;
-                len -= skip;
-                ads->seek_skip -= skip;
-                if (!len)
-                    goto redo;
-            }
+        if (ads->seek_pending && (ret = mpegps_ads_align(s, st, dummy_pos)) < 0)
+            return ret;
+        if (ads->seek_skip) {
+            int skip = FFMIN(len, ads->seek_skip);
+            int64_t next = avio_skip(s->pb, skip);
+            if (next < 0)
+                return next;
+            len -= skip;
+            ads->seek_skip -= skip;
+            if (!len)
+                goto redo;
         }
     }
     if (startcode >= 0xa0 && startcode <= 0xaf && !m->raw_ac3) {
@@ -860,35 +850,31 @@ static int64_t mpegps_read_dts(AVFormatContext *s, int stream_index,
     return dts;
 }
 
-static int mpegps_build_pcm_index(AVFormatContext *s)
+static int mpegps_build_ads_index(AVFormatContext *s, AVStream *st)
 {
     MpegDemuxContext *m = s->priv_data;
     MpegDemuxContext saved = *m;
+    ADSStream *ads = st->priv_data;
     ADSIndex *index = NULL;
     unsigned int size = 0, count = 0;
-    int64_t start = INT64_MAX, original = avio_tell(s->pb);
+    int phase = 0;
+    int64_t original = avio_tell(s->pb);
     int64_t seek_ret;
     int ret = 0;
 
-    for (unsigned int i = 0; i < s->nb_streams; i++) {
-        AVStream *st = s->streams[i];
-        if ((st->id & ADS_STREAM_ID_FLAG) &&
-            st->codecpar->codec_id == AV_CODEC_ID_PCM_S16LE_PLANAR) {
-            ADSStream *ads = st->priv_data;
-            ads->scan_phase = 0;
-            start = FFMIN(start, ads->header_pos);
-        }
-    }
-    if (start == INT64_MAX)
-        return AVERROR(ENOSYS);
     if (original < 0)
         return original;
-    seek_ret = avio_seek(s->pb, start, SEEK_SET);
+    seek_ret = avio_seek(s->pb, ads->header_pos, SEEK_SET);
     if (seek_ret < 0)
         return seek_ret;
 
-    /* Record each PCM PES packet's offset within its interleaved ADS block. */
-    m->indexing = 1;
+    /*
+     * Basic alignment for seeking via byte positions
+     * 
+     * FIXME: This still doesn't account for reconstructing state *before* alignment,
+     * re: PSX ADPCM and IMA ADPCM predictor values
+     */
+    m->ads_indexing = 1;
     for (;;) {
         int startcode, len;
         int64_t pos, pts, dts;
@@ -897,16 +883,9 @@ static int mpegps_build_pcm_index(AVFormatContext *s)
             ret = len == AVERROR_EOF ? s->pb->error : len;
             break;
         }
-        for (unsigned int i = 0; i < s->nb_streams; i++) {
-            AVStream *st = s->streams[i];
-            ADSStream *ads;
+        if (st->id == startcode) {
             ADSIndex *new_index;
-            int header_size;
-            if (st->id != startcode || !(startcode & ADS_STREAM_ID_FLAG) ||
-                st->codecpar->codec_id != AV_CODEC_ID_PCM_S16LE_PLANAR)
-                continue;
-            ads = st->priv_data;
-            header_size = pos == ads->header_pos ? 0x28 : 0;
+            int header_size = pos == ads->header_pos ? 0x28 : 0;
             if (len < 3 + header_size) {
                 ret = AVERROR_INVALIDDATA;
                 goto end;
@@ -921,10 +900,9 @@ static int mpegps_build_pcm_index(AVFormatContext *s)
                 goto end;
             }
             index = new_index;
-            index[count++] = (ADSIndex){ pos, ads->scan_phase };
-            ads->scan_phase = ((int64_t)ads->scan_phase + len - 3 - header_size) %
-                              st->codecpar->block_align;
-            break;
+            index[count++] = (ADSIndex){ pos, phase };
+            phase = ((int64_t)phase + len - 3 - header_size) %
+                    st->codecpar->block_align;
         }
         {
             int64_t next = avio_skip(s->pb, len);
@@ -946,74 +924,68 @@ end:
         av_free(index);
         return ret;
     }
-    m->pcm_index = index;
-    m->pcm_index_count = count;
-    m->pcm_index_built = 1;
+    if (!count) {
+        av_free(index);
+        return AVERROR_INVALIDDATA;
+    }
+    ads->index = index;
+    ads->index_count = count;
     return 0;
 }
 
-static int mpegps_ensure_pcm_index(AVFormatContext *s)
+/* TODO: State *before* alignment to prevent bleed in PSX ADPCM-IMA ADPCM */
+static int mpegps_ads_align(AVFormatContext *s, AVStream *st, int64_t pos)
 {
-    MpegDemuxContext *m = s->priv_data;
-    int ret;
-
-    if (m->pcm_index_built)
-        return 0;
-    ret = mpegps_build_pcm_index(s);
-    if (ret < 0)
-        av_log(s, AV_LOG_ERROR, "Failed to index ADS PCM for seeking\n");
-    return ret;
-}
-
-static int mpegps_pcm_align(AVFormatContext *s, AVStream *st, int64_t pos)
-{
-    MpegDemuxContext *m = s->priv_data;
     ADSStream *ads = st->priv_data;
     unsigned int lo = 0, hi;
-    int ret = mpegps_ensure_pcm_index(s);
 
-    if (ret < 0)
-        return ret;
-    hi = m->pcm_index_count;
+    if (!ads->index) {
+        int ret = mpegps_build_ads_index(s, st);
+        if (ret < 0) {
+            av_log(s, AV_LOG_ERROR, "Failed to index ADS stream for seeking\n");
+            return ret;
+        }
+    }
+
+    hi = ads->index_count;
     while (lo < hi) {
         unsigned int mid = lo + (hi - lo) / 2;
-        if (m->pcm_index[mid].pos < pos)
+        if (ads->index[mid].pos < pos)
             lo = mid + 1;
         else
             hi = mid;
     }
-    if (lo == m->pcm_index_count || m->pcm_index[lo].pos != pos) {
-        av_log(s, AV_LOG_ERROR, "Missing ADS PCM seek alignment\n");
+    if (lo == ads->index_count || ads->index[lo].pos != pos) {
+        av_log(s, AV_LOG_ERROR, "Missing ADS seek alignment\n");
         return AVERROR_INVALIDDATA;
     }
-    /* Drop the remainder of the block that began before the seek. */
     ads->seek_skip = (st->codecpar->block_align -
-                      m->pcm_index[lo].phase) % st->codecpar->block_align;
+                      ads->index[lo].phase) % st->codecpar->block_align;
     ads->seek_pending = 0;
     return 0;
 }
 
-static int mpegps_pcm_reposition(AVFormatContext *s)
+static void mpegps_ads_reposition(AVFormatContext *s)
 {
     for (unsigned int i = 0; i < s->nb_streams; i++) {
         AVStream *st = s->streams[i];
-        if ((st->id & ADS_STREAM_ID_FLAG) &&
-            st->codecpar->codec_id == AV_CODEC_ID_PCM_S16LE_PLANAR) {
+        if (st->id & ADS_STREAM_ID_FLAG) {
             ADSStream *ads = st->priv_data;
-            int ret = mpegps_ensure_pcm_index(s);
-            if (ret < 0)
-                return ret;
             ads->seek_pending = 1;
             ads->seek_skip = 0;
         }
     }
-    return 0;
 }
 
 static int mpegps_read_close(AVFormatContext *s)
 {
-    MpegDemuxContext *m = s->priv_data;
-    av_freep(&m->pcm_index);
+    for (unsigned int i = 0; i < s->nb_streams; i++) {
+        AVStream *st = s->streams[i];
+        if (st->id & ADS_STREAM_ID_FLAG) {
+            ADSStream *ads = st->priv_data;
+            av_freep(&ads->index);
+        }
+    }
     return 0;
 }
 

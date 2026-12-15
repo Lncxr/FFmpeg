@@ -53,6 +53,10 @@
  * ADPCM decoders
  * Features and limitations:
  *
+ * ---------------------------------------------------------
+ * TODO: Update for Sony ADS - PSX ADPCM, Rockstar IMA ADPCM
+ * ---------------------------------------------------------
+ * 
  * Reference documents:
  * http://wiki.multimedia.cx/index.php?title=Category:ADPCM_Audio_Codecs
  * http://www.pcisys.net/~melanson/codecs/simpleaudio.html [dead]
@@ -592,6 +596,7 @@ static inline int16_t adpcm_ima_wav_expand_nibble(ADPCMChannelStatus *c, GetBitC
     return (int16_t)c->predictor;
 }
 
+/* TODO: `c->predictor`, `c->step_index`, `nibble` accumulate errors after alignment */
 int16_t ff_adpcm_ima_qt_expand_nibble(ADPCMChannelStatus *c, int nibble)
 {
     int step_index;
